@@ -117,7 +117,8 @@
 #define IDX_BUF_DEPTH 64
 
 /* Tag Cache Header version 'TCHxx'. Increment when changing internal structures. */
-#define TAGCACHE_MAGIC  0x54434810
+#define TAGCACHE_MAGIC  0x54434811
+#define ARTIST_LIST_SEPARATOR '\x1f'
 
 /* Dump store/restore header version 'TCSxx'. */
 #define TAGCACHE_STATEFILE_MAGIC 0x54435301
@@ -222,7 +223,7 @@ static const char * const tags_str[] = { "artist", "album", "genre", "title",
     "filename", "composer", "comment", "albumartist", "grouping", "year",
     "discnumber", "tracknumber", "canonicalartist", "bitrate", "length",
     "playcount", "rating", "playtime", "lastplayed", "commitid", "mtime",
-    "lastelapsed", "lastoffset"
+    "lastelapsed", "lastoffset", "artistlist"
 #if !defined(LOGF_ENABLE) || !defined(LOGF_CLAUSES)
 };
 #define logf_clauses(...) do { } while(0)
@@ -1669,12 +1670,115 @@ static bool add_uniqbuf(struct tagcache_search *tcs, uint32_t id)
     return true;
 }
 
+static bool read_tag_seek(struct tagcache_search *tcs, int tag, int seek,
+                          char *buf, long bufsz)
+{
+    struct tagfile_entry tag_entry;
+
+#ifdef HAVE_TC_RAMCACHE
+    if (tcs->ramsearch)
+    {
+        struct tagfile_entry *ram_entry =
+            (struct tagfile_entry *)&tcramcache.hdr->tags[tag][seek];
+        strlcpy(buf, ram_entry->tag_data, bufsz);
+        return true;
+    }
+#endif
+
+    if (!open_files(tcs, tag))
+        return false;
+
+    lseek(tcs->idxfd[tag], seek, SEEK_SET);
+    switch (read_tagfile_entry_and_tag(tcs->idxfd[tag],
+                                       &tag_entry, buf, bufsz))
+    {
+        case e_SUCCESS_LEN_ZERO:
+        case e_SUCCESS:
+            return true;
+        default:
+            logf("failed to read artist filter");
+            return false;
+    }
+}
+
+static bool artist_list_contains(const char *artists, const char *artist)
+{
+    const char *start = artists;
+    size_t artist_len = strlen(artist);
+
+    while (*start)
+    {
+        const char *end = strchr(start, ARTIST_LIST_SEPARATOR);
+        size_t len = end ? (size_t)(end - start) : strlen(start);
+
+        if (len == artist_len && !strncasecmp(start, artist, len))
+            return true;
+
+        if (!end)
+            break;
+        start = end + 1;
+    }
+
+    return false;
+}
+
+static bool matches_filters(struct tagcache_search *tcs,
+                            struct index_entry *idx, int idx_id,
+                            char artist_filters[TAGCACHE_MAX_FILTERS]
+                                               [TAGCACHE_BUFSZ])
+{
+    char artists[TAGCACHE_BUFSZ];
+    bool artists_read = false;
+
+    (void)idx_id;
+
+    for (int i = 0; i < tcs->filter_count; i++)
+    {
+        int tag = tcs->filter_tag[i];
+        if (tag == tag_artist)
+        {
+            if (!artists_read)
+            {
+                if (!retrieve(tcs, IF_DIRCACHE(idx_id,) idx, tag_artistlist,
+                              artists, sizeof(artists)))
+                {
+                    logf("failed to retrieve artist list");
+                    return false;
+                }
+                artists_read = true;
+            }
+
+            if (!artist_list_contains(artists, artist_filters[i]))
+                return false;
+        }
+        else if (idx->tag_seek[tag] != tcs->filter_seek[i])
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static bool build_lookup_list(struct tagcache_search *tcs)
 {
     struct index_entry entry;
-    int i, j;
+    char artist_filters[TAGCACHE_MAX_FILTERS][TAGCACHE_BUFSZ];
+    int i;
 
     tcs->seek_list_count = 0;
+    memset(artist_filters, 0, sizeof(artist_filters));
+
+    for (i = 0; i < tcs->filter_count; i++)
+    {
+        if (tcs->filter_tag[i] == tag_artist &&
+            !read_tag_seek(tcs, tag_artist, tcs->filter_seek[i],
+                           artist_filters[i], sizeof(artist_filters[i])))
+        {
+            logf("failed to resolve artist filter");
+            return false;
+        }
+    }
 
 #ifdef HAVE_TC_RAMCACHE
     if (tcs->ramsearch)
@@ -1693,16 +1797,7 @@ static bool build_lookup_list(struct tagcache_search *tcs)
             if (idx->flag & FLAG_DELETED)
                 continue;
 
-            /* Go through all filters.. */
-            for (j = 0; j < tcs->filter_count; j++)
-            {
-                if (idx->tag_seek[tcs->filter_tag[j]] != tcs->filter_seek[j])
-                {
-                    break ;
-                }
-            }
-
-            if (j < tcs->filter_count)
+            if (!matches_filters(tcs, idx, i, artist_filters))
                 continue ;
 
             /* Check for conditions. */
@@ -1753,14 +1848,7 @@ static bool build_lookup_list(struct tagcache_search *tcs)
         if (entry.flag & FLAG_DELETED)
             continue;
 
-        /* Go through all filters.. */
-        for (j = 0; j < tcs->filter_count; j++)
-        {
-            if (entry.tag_seek[tcs->filter_tag[j]] != tcs->filter_seek[j])
-                break ;
-        }
-
-        if (j < tcs->filter_count)
+        if (!matches_filters(tcs, &entry, i, artist_filters))
             continue ;
 
         /* Check for conditions. */
@@ -2189,7 +2277,16 @@ bool tagcache_fill_tags(struct mp3entry *id3, const char *filename)
 
 
     SET(id3->title,         tag_title);
-    SET(id3->artist,        tag_artist);
+    SET(id3->artist,        tag_artistlist);
+    if (id3->artist)
+    {
+        char *p;
+        for (p = id3->artist; *p; p++)
+        {
+            if (*p == ARTIST_LIST_SEPARATOR)
+                *p = ';';
+        }
+    }
     SET(id3->album,         tag_album);
     SET(id3->genre_string,  tag_genre);
     SET(id3->composer,      tag_composer);
@@ -2254,6 +2351,118 @@ static int check_if_empty(char **tag)
     return length + 1;
 }
 
+static size_t artist_separator_length(const char *start, const char *pos)
+{
+    if (*pos == '/' || *pos == ',' || *pos == ';' || *pos == '&')
+        return 1;
+
+    if (pos != start && !isspace((unsigned char)pos[-1]))
+        return 0;
+
+    if (pos != start && pos[0] && pos[1] && pos[2] &&
+        !strncasecmp(pos, "and", 3) &&
+        (unsigned char)pos[3] < 0x80 &&
+        !isalnum((unsigned char)pos[3]) && pos[3] != '_')
+        return 3;
+
+    if (!strncasecmp(pos, "feat", 4) &&
+        !isalnum((unsigned char)pos[4]) && pos[4] != '_')
+        return pos[4] == '.' ? 5 : 4;
+
+    if (!strncasecmp(pos, "ft", 2) &&
+        !isalnum((unsigned char)pos[2]) && pos[2] != '_')
+        return pos[2] == '.' ? 3 : 2;
+
+    return 0;
+}
+
+static bool append_artist(char *artists, size_t artists_size,
+                          char *primary, size_t primary_size,
+                          const char *start, const char *end, int *count)
+{
+    const char *existing;
+    size_t len;
+    size_t artists_len;
+
+    while (start < end && isspace((unsigned char)*start))
+        start++;
+    while (end > start && isspace((unsigned char)end[-1]))
+        end--;
+
+    len = end - start;
+    if (len == 0)
+        return true;
+
+    existing = artists;
+    while (*existing)
+    {
+        const char *existing_end = strchr(existing, ARTIST_LIST_SEPARATOR);
+        size_t existing_len = existing_end
+            ? (size_t)(existing_end - existing) : strlen(existing);
+
+        if (existing_len == len && !strncasecmp(existing, start, len))
+            return true;
+
+        if (!existing_end)
+            break;
+        existing = existing_end + 1;
+    }
+
+    artists_len = strlen(artists);
+    if (len >= primary_size || artists_len + len + (artists_len ? 1 : 0)
+        >= artists_size)
+        return false;
+
+    if (*count == 0)
+    {
+        memcpy(primary, start, len);
+        primary[len] = '\0';
+    }
+    else
+    {
+        artists[artists_len++] = ARTIST_LIST_SEPARATOR;
+    }
+
+    memcpy(artists + artists_len, start, len);
+    artists[artists_len + len] = '\0';
+    (*count)++;
+    return true;
+}
+
+static bool build_artist_list(const char *artist, char *primary,
+                              size_t primary_size, char *artists,
+                              size_t artists_size)
+{
+    const char *token_start = artist;
+    const char *pos = artist;
+    int count = 0;
+
+    artists[0] = '\0';
+    primary[0] = '\0';
+
+    if (artist == NULL)
+        return true;
+
+    while (*pos)
+    {
+        size_t sep_len = artist_separator_length(token_start, pos);
+        if (sep_len == 0)
+        {
+            pos++;
+            continue;
+        }
+
+        if (!append_artist(artists, artists_size, primary, primary_size,
+                           token_start, pos, &count))
+            return false;
+        pos += sep_len;
+        token_start = pos;
+    }
+
+    return append_artist(artists, artists_size, primary, primary_size,
+                         token_start, pos, &count);
+}
+
 #ifdef __PCTOOL__
 static void db_log(const char *prefix, const char *msg)
 {
@@ -2288,6 +2497,10 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
     bool ret;
     int idx_id = -1;
     char tracknumfix[3];
+    char artist_primary[TAG_MAXLEN + 1];
+    char artist_values[TAG_MAXLEN + 1];
+    char *artist_primary_ptr = NULL;
+    char *artist_values_ptr = NULL;
     int offset = 0;
     int path_length = strlen(path);
     bool has_artist;
@@ -2386,9 +2599,23 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
     has_grouping = id3.grouping != NULL
         && strlen(id3.grouping) > 0;
 
+    if (has_artist)
+    {
+        if (!build_artist_list(id3.artist, artist_primary,
+                               sizeof(artist_primary), artist_values,
+                               sizeof(artist_values)))
+        {
+            logf("artist tag too long: %s", path);
+            return;
+        }
+        artist_primary_ptr = artist_primary;
+        artist_values_ptr = artist_values;
+    }
+
     ADD_TAG(entry, tag_filename, &path);
     ADD_TAG(entry, tag_title, &id3.title);
-    ADD_TAG(entry, tag_artist, &id3.artist);
+    ADD_TAG(entry, tag_artist, &artist_primary_ptr);
+    ADD_TAG(entry, tag_artistlist, &artist_values_ptr);
     ADD_TAG(entry, tag_album, &id3.album);
     ADD_TAG(entry, tag_genre, &id3.genre_string);
     ADD_TAG(entry, tag_composer, &id3.composer);
@@ -2396,7 +2623,7 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
     ADD_TAG(entry, tag_albumartist, &id3.albumartist);
     if (has_artist)
     {
-        ADD_TAG(entry, tag_virt_canonicalartist, &id3.artist);
+        ADD_TAG(entry, tag_virt_canonicalartist, &artist_primary_ptr);
     }
     else
     {
@@ -2418,7 +2645,8 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
     /* And tags also... Correct order is critical */
     write_item(path);
     write_item(id3.title);
-    write_item(id3.artist);
+    write_item(artist_primary_ptr);
+    write_item(artist_values_ptr);
     write_item(id3.album);
     write_item(id3.genre_string);
     write_item(id3.composer);
@@ -2426,7 +2654,7 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
     write_item(id3.albumartist);
     if (has_artist)
     {
-        write_item(id3.artist);
+        write_item(artist_primary_ptr);
     }
     else
     {
@@ -2472,13 +2700,14 @@ static bool tempbuf_insert(char *str, int id, int idx_id, bool unique)
 
             if (!strcasecmp(str, index[i].str))
             {
-                if (id < 0 || id >= lookup_buffer_depth)
+                if (id >= lookup_buffer_depth)
                 {
                     logf("lookup buf overf.: %d", id);
                     return false;
                 }
 
-                lookup[id] = &index[i];
+                if (id >= 0)
+                    lookup[id] = &index[i];
                 return true;
             }
         }
@@ -2644,6 +2873,94 @@ inline static int tempbuf_find_location(int id)
         return -1;
 
     return entry->seek;
+}
+
+static bool count_new_artist_values(int tmpfd, struct tagcache_header *h,
+                                    long *extra_values)
+{
+    off_t restore_pos = lseek(tmpfd, 0, SEEK_CUR);
+    long value_count = 0;
+
+    if (restore_pos < 0 ||
+        lseek(tmpfd, sizeof(struct tagcache_header), SEEK_SET) < 0)
+        return false;
+
+    for (int i = 0; i < h->entry_count; i++)
+    {
+        struct temp_file_entry entry;
+        off_t data_pos;
+        int length;
+        long values = 0;
+
+        if (read(tmpfd, &entry, sizeof(entry)) != sizeof(entry))
+            goto failure;
+
+        data_pos = lseek(tmpfd, 0, SEEK_CUR);
+        length = entry.tag_length[tag_artistlist];
+        if (data_pos < 0 || length <= 0 || length >= build_idx_bufsz ||
+            entry.tag_offset[tag_artistlist] < 0 ||
+            entry.tag_offset[tag_artistlist] + length > entry.data_length ||
+            lseek(tmpfd, data_pos + entry.tag_offset[tag_artistlist],
+                  SEEK_SET) < 0 ||
+            read(tmpfd, build_idx_buf, length) != length)
+            goto failure;
+
+        str_setlen(build_idx_buf, length);
+        if (*build_idx_buf)
+        {
+            values = 1;
+            for (char *p = build_idx_buf; *p; p++)
+            {
+                if (*p == ARTIST_LIST_SEPARATOR)
+                    values++;
+            }
+        }
+        value_count += values;
+
+        if (lseek(tmpfd, data_pos + entry.data_length, SEEK_SET) < 0)
+            goto failure;
+    }
+
+    if (lseek(tmpfd, restore_pos, SEEK_SET) < 0)
+        return false;
+
+    *extra_values = MAX(value_count - h->entry_count, 0);
+    return true;
+
+failure:
+    lseek(tmpfd, restore_pos, SEEK_SET);
+    return false;
+}
+
+static bool insert_artist_values(char *artists, int id)
+{
+    char *artist = artists;
+    bool first = true;
+
+    while (*artist)
+    {
+        char *end = strchr(artist, ARTIST_LIST_SEPARATOR);
+        if (end)
+            *end = '\0';
+
+        if (*artist)
+        {
+#if defined(PLUGIN)
+            if (user_check_tag(tag_artist, artist))
+#endif /* defined(PLUGIN) */
+            {
+                if (!tempbuf_insert(artist, first ? id : -1, -1, true))
+                    return false;
+                first = false;
+            }
+        }
+
+        if (!end)
+            break;
+        artist = end + 1;
+    }
+
+    return !first || tempbuf_insert(UNTAGGED, id, -1, true);
 }
 
 static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
@@ -2914,16 +3231,38 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
         remove_files(); /* Just to be sure we are clean. */
 
     /* Open the index file, which contains the tag names. */
+    memset(&tch, 0, sizeof(tch));
     fd = open_tag_fd(&tch, index_type, true);
     if (fd >= 0)
     {
         logf("tch.datasize=%" PRId32, tch.datasize);
+        if (index_type == tag_artist)
+        {
+            long extra_values;
+            if (!count_new_artist_values(tmpfd, h, &extra_values))
+            {
+                logf("failed to count artist values");
+                close(fd);
+                return -2;
+            }
+            commit_entry_count += tch.entry_count + extra_values;
+        }
         lookup_buffer_depth = 1 +
         /* First part */ commit_entry_count +
         /* Second part */ (tch.datasize / TAGFILE_ENTRY_CHUNK_LENGTH);
     }
     else
     {
+        if (index_type == tag_artist)
+        {
+            long extra_values;
+            if (!count_new_artist_values(tmpfd, h, &extra_values))
+            {
+                logf("failed to count artist values");
+                return -2;
+            }
+            commit_entry_count += extra_values;
+        }
         lookup_buffer_depth = 1 +
         /* First part */ commit_entry_count +
         /* Second part */ 0;
@@ -2983,48 +3322,54 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
          */
         if (TAGCACHE_IS_SORTED(index_type))
         {
-            logf("loading tags...");
-            for (i = 0; i < tch.entry_count && !USR_CANCEL; i++)
+            if (index_type != tag_artist)
             {
-                struct tagfile_entry entry;
-                int loc = lseek(fd, 0, SEEK_CUR);
-                bool ret;
-                switch (read_tagfile_entry_and_tag(fd, &entry, build_idx_buf, build_idx_bufsz))
+                logf("loading tags...");
+                for (i = 0; i < tch.entry_count && !USR_CANCEL; i++)
                 {
-                    case e_SUCCESS_LEN_ZERO: /* Skip deleted entries. */
-                        continue;
-                    case e_SUCCESS:
-                         break;
-                    case e_ENTRY_SIZEMISMATCH:
-                        logf("read error #7");
-                        close(fd);
-                        return -2;
-                    case e_TAG_TOOLONG:
-                        logf("too long tag #3");
-                        close(fd);
-                        return -2;
-                    case e_TAG_SIZEMISMATCH:
-                        logf("read error #8");
-                        close(fd);
-                        return -2;
-                }
+                    struct tagfile_entry entry;
+                    int loc = lseek(fd, 0, SEEK_CUR);
+                    bool ret;
+                    switch (read_tagfile_entry_and_tag(fd, &entry,
+                                                       build_idx_buf,
+                                                       build_idx_bufsz))
+                    {
+                        case e_SUCCESS_LEN_ZERO: /* Skip deleted entries. */
+                            continue;
+                        case e_SUCCESS:
+                             break;
+                        case e_ENTRY_SIZEMISMATCH:
+                            logf("read error #7");
+                            close(fd);
+                            return -2;
+                        case e_TAG_TOOLONG:
+                            logf("too long tag #3");
+                            close(fd);
+                            return -2;
+                        case e_TAG_SIZEMISMATCH:
+                            logf("read error #8");
+                            close(fd);
+                            return -2;
+                    }
 
-                /**
-                 * Save the tag and tag id in the memory buffer. Tag id
-                 * is saved so we can later reindex the master lookup
-                 * table when the index gets resorted.
-                 */
-                ret = tempbuf_insert(build_idx_buf, loc/TAGFILE_ENTRY_CHUNK_LENGTH
-                                     + commit_entry_count, entry.idx_id,
-                                     TAGCACHE_IS_UNIQUE(index_type));
-                if (!ret)
-                {
-                    close(fd);
-                    return -3;
+                    /**
+                     * Save the tag and tag id in the memory buffer. Tag id
+                     * is saved so we can later reindex the master lookup
+                     * table when the index gets resorted.
+                     */
+                    ret = tempbuf_insert(
+                        build_idx_buf,
+                        loc/TAGFILE_ENTRY_CHUNK_LENGTH + commit_entry_count,
+                        entry.idx_id, TAGCACHE_IS_UNIQUE(index_type));
+                    if (!ret)
+                    {
+                        close(fd);
+                        return -3;
+                    }
+                    do_timed_yield();
                 }
-                do_timed_yield();
+                logf("done");
             }
-            logf("done");
         }
         else
             tempbufidx = tch.entry_count;
@@ -3129,9 +3474,68 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
         lseek(tmpfd, sizeof(struct tagcache_header), SEEK_SET);
         /* h is the header of the temporary file containing new tags. */
         logf("inserting new tags...");
+
+        if (index_type == tag_artist && tcmh.tch.entry_count > 0)
+        {
+            struct tagcache_header artistlist_header;
+            struct tagfile_entry artistlist_entry;
+            int artistlist_fd = open_tag_fd(&artistlist_header,
+                                            tag_artistlist, false);
+            if (artistlist_fd < 0)
+            {
+                logf("failed to open artist lists");
+                error = true;
+                goto error_exit;
+            }
+
+            lseek(masterfd, sizeof(struct master_header), SEEK_SET);
+            for (i = 0; i < tcmh.tch.entry_count && !USR_CANCEL; i++)
+            {
+                struct index_entry old_entry;
+
+                if (read_index_entries(masterfd, &old_entry, 1) !=
+                    sizeof(struct index_entry))
+                {
+                    logf("failed to read existing artist entry");
+                    error = true;
+                    break;
+                }
+
+                if (old_entry.flag & FLAG_DELETED)
+                    continue;
+
+                lseek(artistlist_fd, old_entry.tag_seek[tag_artistlist],
+                      SEEK_SET);
+                switch (read_tagfile_entry_and_tag(artistlist_fd,
+                                                   &artistlist_entry,
+                                                   build_idx_buf,
+                                                   build_idx_bufsz))
+                {
+                    case e_SUCCESS_LEN_ZERO:
+                    case e_SUCCESS:
+                        break;
+                    default:
+                        logf("failed to read existing artist list");
+                        error = true;
+                        break;
+                }
+                if (error ||
+                    !insert_artist_values(build_idx_buf, i))
+                {
+                    error = true;
+                    break;
+                }
+            }
+
+            close(artistlist_fd);
+            if (error)
+                goto error_exit;
+        }
+
         for (i = 0; i < h->entry_count && !USR_CANCEL; i++)
         {
             struct temp_file_entry entry;
+            off_t data_pos;
 
             if (read(tmpfd, &entry, sizeof(struct temp_file_entry)) !=
                 sizeof(struct temp_file_entry))
@@ -3141,43 +3545,81 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                 goto error_exit;
             }
 
-            /* Read data. */
-            if (entry.tag_length[index_type] >= build_idx_bufsz)
+            data_pos = lseek(tmpfd, 0, SEEK_CUR);
+            if (data_pos < 0)
             {
-                logf("too long entry!");
+                logf("failed to get temp entry offset");
                 error = true;
                 goto error_exit;
             }
 
-            lseek(tmpfd, entry.tag_offset[index_type], SEEK_CUR);
-            if (read(tmpfd, build_idx_buf, entry.tag_length[index_type]) !=
-                entry.tag_length[index_type])
+            if (index_type == tag_artist)
             {
-                logf("read fail #4");
-                error = true;
-                goto error_exit;
-            }
-            str_setlen(build_idx_buf, entry.tag_length[index_type]);
-
-#if defined(PLUGIN)
-            if (user_check_tag(index_type, build_idx_buf))
-#endif /*defined(PLUGIN)*/
-            {
-                if (TAGCACHE_IS_UNIQUE(index_type))
-                    error = !tempbuf_insert(build_idx_buf, i, -1, true);
-                else
-                    error = !tempbuf_insert(build_idx_buf, i,
-                                            tcmh.tch.entry_count + i, false);
-
-                if (error)
+                int length = entry.tag_length[tag_artistlist];
+                if (length <= 0 || length >= build_idx_bufsz ||
+                    entry.tag_offset[tag_artistlist] < 0 ||
+                    entry.tag_offset[tag_artistlist] + length > entry.data_length ||
+                    lseek(tmpfd, data_pos + entry.tag_offset[tag_artistlist],
+                          SEEK_SET) < 0 ||
+                    read(tmpfd, build_idx_buf, length) != length)
+                {
+                    logf("failed to read artist list");
+                    error = true;
+                    goto error_exit;
+                }
+                str_setlen(build_idx_buf, length);
+                if (!insert_artist_values(build_idx_buf,
+                                          tcmh.tch.entry_count + i))
                 {
                     logf("insert error");
+                    error = true;
                     goto error_exit;
                 }
             }
+            else
+            {
+                /* Read data. */
+                if (entry.tag_length[index_type] >= build_idx_bufsz ||
+                    lseek(tmpfd, data_pos + entry.tag_offset[index_type],
+                          SEEK_SET) < 0 ||
+                    read(tmpfd, build_idx_buf, entry.tag_length[index_type]) !=
+                        entry.tag_length[index_type])
+                {
+                    logf("read fail #4");
+                    error = true;
+                    goto error_exit;
+                }
+                str_setlen(build_idx_buf, entry.tag_length[index_type]);
+
+#if defined(PLUGIN)
+                if (user_check_tag(index_type, build_idx_buf))
+#endif /*defined(PLUGIN)*/
+                {
+                    if (TAGCACHE_IS_UNIQUE(index_type))
+                    {
+                        int id = index_type == tag_artist
+                            ? tcmh.tch.entry_count + i : i;
+                        error = !tempbuf_insert(build_idx_buf, id, -1, true);
+                    }
+                    else
+                        error = !tempbuf_insert(build_idx_buf, i,
+                                                tcmh.tch.entry_count + i, false);
+
+                    if (error)
+                    {
+                        logf("insert error");
+                        goto error_exit;
+                    }
+                }
+            }
+
             /* Skip to next. */
-            lseek(tmpfd, entry.data_length - entry.tag_offset[index_type] -
-                    entry.tag_length[index_type], SEEK_CUR);
+            if (lseek(tmpfd, data_pos + entry.data_length, SEEK_SET) < 0)
+            {
+                logf("failed to seek to next temp entry");
+                error = true;
+                goto error_exit;
+            }
             do_timed_yield();
         }
         logf("done");
@@ -3226,9 +3668,17 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                     continue;
                 }
 
-                idxbuf[j].tag_seek[index_type] = tempbuf_find_location(
-                    idxbuf[j].tag_seek[index_type]/TAGFILE_ENTRY_CHUNK_LENGTH
-                    + commit_entry_count);
+                if (index_type == tag_artist)
+                {
+                    idxbuf[j].tag_seek[index_type] =
+                        tempbuf_find_location(i + j);
+                }
+                else
+                {
+                    idxbuf[j].tag_seek[index_type] = tempbuf_find_location(
+                        idxbuf[j].tag_seek[index_type] /
+                            TAGFILE_ENTRY_CHUNK_LENGTH + commit_entry_count);
+                }
 
                 if (idxbuf[j].tag_seek[index_type] < 0)
                 {
@@ -3336,7 +3786,9 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
             else
             {
                 /* Locate the correct entry from the sorted array. */
-                idxbuf[j].tag_seek[index_type] = tempbuf_find_location(i + j);
+                int id = index_type == tag_artist
+                    ? tcmh.tch.entry_count + i + j : i + j;
+                idxbuf[j].tag_seek[index_type] = tempbuf_find_location(id);
                 if (idxbuf[j].tag_seek[index_type] < 0)
                 {
                     logf("entry not found (%d)", j);
@@ -4064,6 +4516,9 @@ bool tagcache_create_changelog(struct tagcache_search *tcs)
         /* Now retrieve all tags. */
         for (j = 0; j < TAG_COUNT; j++)
         {
+            if (j == tag_artistlist)
+                continue;
+
             if (TAGCACHE_IS_NUMERIC(j))
             {
                 itoa_buf(temp, sizeof temp, (int)idx.tag_seek[j]);
@@ -4091,9 +4546,16 @@ static bool delete_entry(long idx_id)
 {
     int fd = -1;
     int masterfd = -1;
+    int artistlist_fd = -1;
     int tag, i;
     struct index_entry idx, myidx;
     struct master_header myhdr;
+    struct tagcache_header artistlist_header;
+    struct tagfile_entry artistlist_entry;
+    char deleted_artist_list[TAGCACHE_BUFSZ];
+    char *deleted_artists[(TAGCACHE_BUFSZ + 1) / 2];
+    bool artist_in_use[(TAGCACHE_BUFSZ + 1) / 2] = { false };
+    int deleted_artist_count = 0;
     int in_use[TAG_COUNT];
 
     logf("delete_entry(): %ld", idx_id);
@@ -4112,6 +4574,49 @@ static bool delete_entry(long idx_id)
     {
         logf("delete_entry(): already deleted!");
         goto cleanup;
+    }
+
+    artistlist_fd = open_tag_fd(&artistlist_header, tag_artistlist, false);
+    if (artistlist_fd < 0)
+        goto cleanup;
+
+    if (lseek(artistlist_fd, myidx.tag_seek[tag_artistlist], SEEK_SET) < 0)
+    {
+        logf("delete_entry(): artist list seek error");
+        goto cleanup;
+    }
+    switch (read_tagfile_entry_and_tag(artistlist_fd, &artistlist_entry,
+                                       build_idx_buf, build_idx_bufsz))
+    {
+        case e_SUCCESS_LEN_ZERO:
+        case e_SUCCESS:
+            break;
+        default:
+            logf("delete_entry(): artist list read error");
+            goto cleanup;
+    }
+
+    strlcpy(deleted_artist_list,
+            *build_idx_buf ? build_idx_buf : UNTAGGED,
+            sizeof(deleted_artist_list));
+    char *artist = deleted_artist_list;
+    while (*artist)
+    {
+        char *end = strchr(artist, ARTIST_LIST_SEPARATOR);
+        if (end)
+            *end = '\0';
+        if (*artist)
+        {
+            deleted_artists[deleted_artist_count++] = artist;
+        }
+        if (!end)
+            break;
+        artist = end + 1;
+    }
+    if (deleted_artist_count == 0)
+    {
+        strlcpy(deleted_artist_list, UNTAGGED, sizeof(deleted_artist_list));
+        deleted_artists[deleted_artist_count++] = deleted_artist_list;
     }
 
     myidx.flag |= FLAG_DELETED;
@@ -4141,15 +4646,40 @@ static bool delete_entry(long idx_id)
         if (idxp->flag & FLAG_DELETED)
             continue;
 
+        if (lseek(artistlist_fd, idxp->tag_seek[tag_artistlist], SEEK_SET) < 0)
+        {
+            logf("delete_entry(): artist list seek error");
+            goto cleanup;
+        }
+        switch (read_tagfile_entry_and_tag(artistlist_fd, &artistlist_entry,
+                                           build_idx_buf, build_idx_bufsz))
+        {
+            case e_SUCCESS_LEN_ZERO:
+            case e_SUCCESS:
+                for (int j = 0; j < deleted_artist_count; j++)
+                {
+                    if (!artist_in_use[j] &&
+                        artist_list_contains(build_idx_buf, deleted_artists[j]))
+                        artist_in_use[j] = true;
+                }
+                break;
+            default:
+                logf("delete_entry(): artist list read error");
+                goto cleanup;
+        }
+
         for (tag = 0; tag < TAG_COUNT; tag++)
         {
-            if (TAGCACHE_IS_NUMERIC(tag))
+            if (TAGCACHE_IS_NUMERIC(tag) || tag == tag_artist)
                 continue;
 
             if (idxp->tag_seek[tag] == myidx.tag_seek[tag])
                 in_use[tag]++;
         }
     }
+    in_use[tag_artist] = artist_in_use[0];
+    close(artistlist_fd);
+    artistlist_fd = -1;
 
     /* Now delete all tags no longer in use. */
     for (tag = 0; tag < TAG_COUNT; tag++)
@@ -4234,6 +4764,85 @@ static bool delete_entry(long idx_id)
         fd = -1;
     }
 
+    if (deleted_artist_count > 1)
+    {
+        struct tagcache_header artist_header;
+        struct tagfile_entry artist_entry;
+        int artist_fd = open_tag_fd(&artist_header, tag_artist, true);
+
+        if (artist_fd < 0)
+            goto cleanup;
+
+        if (lseek(artist_fd, sizeof(struct tagcache_header), SEEK_SET) < 0)
+        {
+            logf("delete_entry(): artist index seek error");
+            close(artist_fd);
+            goto cleanup;
+        }
+        for (i = 0; i < artist_header.entry_count; i++)
+        {
+            off_t entry_pos = lseek(artist_fd, 0, SEEK_CUR);
+            off_t next_pos;
+            bool matched = false;
+
+            if (entry_pos < 0)
+            {
+                logf("delete_entry(): artist index seek error");
+                close(artist_fd);
+                goto cleanup;
+            }
+
+            switch (read_tagfile_entry_and_tag(artist_fd, &artist_entry,
+                                               build_idx_buf,
+                                               build_idx_bufsz))
+            {
+                case e_SUCCESS_LEN_ZERO:
+                    break;
+                case e_SUCCESS:
+                    for (int j = 0; j < deleted_artist_count; j++)
+                    {
+                        if (!artist_in_use[j] &&
+                            !strcasecmp(build_idx_buf, deleted_artists[j]))
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    break;
+                default:
+                    logf("delete_entry(): artist index read error");
+                    close(artist_fd);
+                    goto cleanup;
+            }
+
+            next_pos = lseek(artist_fd, 0, SEEK_CUR);
+            if (next_pos < 0)
+            {
+                logf("delete_entry(): artist index seek error");
+                close(artist_fd);
+                goto cleanup;
+            }
+            if (matched)
+            {
+                if (lseek(artist_fd, entry_pos + sizeof(struct tagfile_entry),
+                          SEEK_SET) < 0 ||
+                    write(artist_fd, "", 1) != 1)
+                {
+                    logf("delete_entry(): artist index write error");
+                    close(artist_fd);
+                    goto cleanup;
+                }
+                if (lseek(artist_fd, next_pos, SEEK_SET) < 0)
+                {
+                    logf("delete_entry(): artist index seek error");
+                    close(artist_fd);
+                    goto cleanup;
+                }
+            }
+        }
+        close(artist_fd);
+    }
+
     /* Write index entry back into master index. */
     lseek(masterfd, sizeof(struct master_header) +
           (idx_id * sizeof(struct index_entry)), SEEK_SET);
@@ -4250,6 +4859,8 @@ static bool delete_entry(long idx_id)
     cleanup:
     if (fd >= 0)
         close(fd);
+    if (artistlist_fd >= 0)
+        close(artistlist_fd);
     if (masterfd >= 0)
         close(masterfd);
 

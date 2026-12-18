@@ -2263,6 +2263,20 @@
   </voice>
 </phrase>
 <phrase>
+  id: LANG_TAGNAVI_SHUFFLE_ALL_TRACKS
+  desc: "[Shuffle all tracks]" entry in tag browser
+  user: core
+  <source>
+    *: "[Shuffle all tracks]"
+  </source>
+  <dest>
+    *: "[Shuffle all tracks]"
+  </dest>
+  <voice>
+    *: "Shuffle all tracks"
+  </voice>
+</phrase>
+<phrase>
   id: LANG_DISPLAY
   desc: in settings_menu()
   user: core

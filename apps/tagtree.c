@@ -1765,6 +1765,7 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
     if (tag != tag_title && tag != tag_filename && !csi->hide_special)
     {
         bool show_album_sorted = (tag == tag_album);
+        bool show_shuffle_all = level == 1 && csi->tagorder[0] == tag_artist;
         int show_album_sorted_offset = (show_album_sorted ? 1 : 0);
         if (offset == 0 && show_album_sorted)
         {
@@ -1796,9 +1797,21 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
             current_entry_count++;
             c->special_entry_count++;
         }
+        if (show_shuffle_all && offset <= (2 + show_album_sorted_offset))
+        {
+            dptr->newtable = TABLE_ALLSUBENTRIES;
+            dptr->name = ID2P(LANG_TAGNAVI_SHUFFLE_ALL_TRACKS);
+            dptr->extraseek = 0;
+            dptr->customaction = ONPLAY_CUSTOMACTION_SHUFFLE_SONGS;
+            dptr++;
+            current_entry_count++;
+            c->special_entry_count++;
+        }
 
         total_count += 2;
         if (show_album_sorted)
+            total_count++;
+        if (show_shuffle_all)
             total_count++;
     }
 

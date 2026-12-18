@@ -38,6 +38,31 @@ viewers iconset..+x2: icons/viewers.6x8x2.bmp
 </theme>
 
 <theme>
+Name: iRB_Classic
+Authors: IRD, based on iClassic Square by Humberto Santana; customized for this checkout
+WPS: yes
+SBS: yes
+FMS: yes
+
+<main>
+backdrop: backdrops/iRB_Classic.bmp
+Font: 20-SFCompactText-SemiBold.fnt
+statusbar: off
+foreground color: 000000
+background color: FFFFFF
+selector type: bar (gradient)
+line selector start color: 6BA6DE
+line selector end color: 186DBD
+line selector text color: FFFFFF
+filetype colours: -
+iconset: -
+viewers iconset: -
+show icons: off
+ui viewport: -
+</main>
+</theme>
+
+<theme>
 Name: rockbox_failsafe
 Author: Rockbox team
 
