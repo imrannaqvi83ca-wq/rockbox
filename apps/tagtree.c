@@ -91,6 +91,7 @@ enum table {
     TABLE_NAVIBROWSE,
     TABLE_ALLSUBENTRIES,
     TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS,
+    TABLE_ALBUM_SHUFFLE,
     TABLE_PLAYTRACK,
 };
 
@@ -1664,10 +1665,13 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
 #endif
         , 0, 0, 0);
 
-    if (c->currtable == TABLE_ALLSUBENTRIES || c->currtable == TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS)
+    if (c->currtable == TABLE_ALLSUBENTRIES
+        || c->currtable == TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS
+        || c->currtable == TABLE_ALBUM_SHUFFLE)
     {
         tag = tag_title;
-        level--;
+        if (c->currtable != TABLE_ALBUM_SHUFFLE)
+            level--;
     }
     else
         tag = csi->tagorder[level];
@@ -1813,6 +1817,21 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
             total_count++;
         if (show_shuffle_all)
             total_count++;
+    }
+    else if (c->currtable == TABLE_NAVIBROWSE && tag == tag_title && level > 0
+             && csi->tagorder[level - 1] == tag_album && !csi->hide_special)
+    {
+        if (offset == 0)
+        {
+            dptr->newtable = TABLE_ALBUM_SHUFFLE;
+            dptr->name = ID2P(LANG_TAGNAVI_SHUFFLE_ALL_TRACKS);
+            dptr->extraseek = 0;
+            dptr->customaction = ONPLAY_CUSTOMACTION_SHUFFLE_SONGS;
+            dptr++;
+            current_entry_count++;
+            c->special_entry_count++;
+        }
+        total_count++;
     }
 
     while (tagcache_get_next(&tcs, tcs_buf, tcs_bufsz))
@@ -2129,6 +2148,7 @@ int tagtree_load(struct tree_context* c)
 
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
+        case TABLE_ALBUM_SHUFFLE:
         case TABLE_NAVIBROWSE:
             logf("navibrowse...");
 
@@ -2356,6 +2376,7 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
         case TABLE_NAVIBROWSE:
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
+        case TABLE_ALBUM_SHUFFLE:
             if (newextra == TABLE_PLAYTRACK)
             {
                 adjust_selection = false;
@@ -2679,7 +2700,8 @@ static bool goto_allsubentries(int newtable)
 {
     int i = 0;
     while (i < 2 && (newtable == TABLE_NAVIBROWSE || newtable == TABLE_ALLSUBENTRIES
-        || newtable == TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS))
+        || newtable == TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS
+        || newtable == TABLE_ALBUM_SHUFFLE))
     {
         tagtree_enter(tc, false);
         tagtree_load(tc);
@@ -2927,6 +2949,7 @@ char *tagtree_get_title(struct tree_context* c)
         case TABLE_NAVIBROWSE:
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
+        case TABLE_ALBUM_SHUFFLE:
             logf("%s (NAVI/ALLSUB) idx: %d %s", __func__,
                  c->currextra, current_title[c->currextra]);
             return current_title[c->currextra];
@@ -2941,7 +2964,9 @@ int tagtree_get_attr(struct tree_context* c)
     switch (c->currtable)
     {
         case TABLE_NAVIBROWSE:
-            if (csi->tagorder[c->currextra] == tag_title
+            if (tagtree_get_entry(c, c->selected_item)->newtable == TABLE_ALBUM_SHUFFLE)
+                attr = ATTR_DIRECTORY;
+            else if (csi->tagorder[c->currextra] == tag_title
                 || csi->tagorder[c->currextra] == tag_virt_basename)
                 attr = FILE_ATTR_AUDIO;
             else
@@ -2950,6 +2975,7 @@ int tagtree_get_attr(struct tree_context* c)
 
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
+        case TABLE_ALBUM_SHUFFLE:
             attr = FILE_ATTR_AUDIO;
             break;
 

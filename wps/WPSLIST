@@ -54,6 +54,7 @@ selector type: bar (gradient)
 line selector start color: 6BA6DE
 line selector end color: 186DBD
 line selector text color: FFFFFF
+scrollbar: right
 filetype colours: -
 iconset: -
 viewers iconset: -

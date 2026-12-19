@@ -62,6 +62,7 @@ my $bgcolor;
 my $sepcolor;
 my $sep;
 my $statusbar;
+my $scrollbar;
 my $remotestatusbar;
 my $author;
 my $backdrop;
@@ -319,6 +320,7 @@ MOO
 
     push @out, "font: $font\n"                  if (defined($font));
     push @out, "statusbar: $statusbar\n"        if (defined($statusbar));
+    push @out, "scrollbar: $scrollbar\n"        if (defined($scrollbar));
     push @out, "iconset: $iconset\n"            if (defined($iconset));
     push @out, "viewers iconset: $viewericon\n" if (defined($viewericon));
     push @out, "show icons: $showicons\n"       if (defined($viewericon) && defined($showicons));
@@ -461,6 +463,7 @@ while(<WPS>) {
         undef $sepcolor;
         undef $sep;
         undef $statusbar;
+        undef $scrollbar;
         undef $remotestatusbar;
         undef $author;
         undef $backdrop;
@@ -531,6 +534,9 @@ while(<WPS>) {
             }
             elsif($_ = check_res_feature($l, "Statusbar")) {
                 $statusbar = $_;
+            }
+            elsif($_ = check_res_feature($l, "Scrollbar")) {
+                $scrollbar = $_;
             }
             elsif($_ = check_res_feature($l, "Backdrop")) {
                 $backdrop = $_;
