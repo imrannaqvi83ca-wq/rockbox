@@ -27,6 +27,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include "string-extra.h"
 #include "config.h"
 #include "system.h"
@@ -64,6 +65,8 @@
 
 #define TAGNAVI_DEFAULT_CONFIG  ROCKBOX_DIR "/tagnavi.config"
 #define TAGNAVI_USER_CONFIG     ROCKBOX_DIR "/tagnavi_user.config"
+#define TAGTREE_FAVOURITE_ARTISTS ROCKBOX_DIR "/favourite_artists.txt"
+#define TAGTREE_FAVOURITE_ALBUMS ROCKBOX_DIR "/favourite_albums.txt"
 
 static int tagtree_play_folder(struct tree_context* c);
 
@@ -92,6 +95,9 @@ enum table {
     TABLE_ALLSUBENTRIES,
     TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS,
     TABLE_ALBUM_SHUFFLE,
+    TABLE_FAVOURITE_ARTISTS,
+    TABLE_FAVOURITE_ALBUMS,
+    TABLE_FAVOURITE_TOGGLE,
     TABLE_PLAYTRACK,
 };
 
@@ -208,8 +214,19 @@ struct menu_root {
     struct menu_entry *items[TAGMENU_MAX_ITEMS];
 };
 
+static struct search_instruction favourite_artist_search = {
+    .tagorder = { tag_artist, tag_album, tag_title },
+    .tagorder_count = 3,
+};
+
+static struct search_instruction favourite_album_search = {
+    .tagorder = { tag_album, tag_title },
+    .tagorder_count = 2,
+};
+
 /* Statusbar text of the current view. */
 static char current_title[MAX_TAGS][128];
+static char current_name[MAX_TAGS + 1][SEARCHSTR_SIZE];
 
 static struct menu_root * menus[TAGMENU_MAX_MENUS];
 static struct menu_root * menu;
@@ -339,6 +356,344 @@ static char* tagtree_strdup(const char* buf)
     if (dest)
         strcpy(dest, buf);
     return dest;
+}
+
+static const char *favourite_file(int tag)
+{
+    if (tag == tag_artist)
+        return TAGTREE_FAVOURITE_ARTISTS;
+    if (tag == tag_album)
+        return TAGTREE_FAVOURITE_ALBUMS;
+    return NULL;
+}
+
+static bool favourite_recover(const char *path)
+{
+    char backup[MAX_PATH];
+    snprintf(backup, sizeof(backup), "%s.bak", path);
+
+    if (!file_exists(path) && file_exists(backup))
+    {
+        if (rename(backup, path) < 0)
+        {
+            logf("favorite recovery failed: %s", path);
+            return false;
+        }
+    }
+    else if (file_exists(path) && file_exists(backup))
+    {
+        if (remove(backup) < 0)
+        {
+            logf("favorite backup cleanup failed: %s", backup);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+struct favourite_match_context
+{
+    const char *name;
+    bool found;
+};
+
+static int favourite_match_line(int line, char *buf, void *parameters)
+{
+    (void)line;
+    struct favourite_match_context *ctx = parameters;
+    if (!strcmp(buf, ctx->name))
+        ctx->found = true;
+    return 0;
+}
+
+static bool favourite_contains(int tag, const char *name, bool *found)
+{
+    const char *path = favourite_file(tag);
+    if (!path || !name || !name[0])
+        return false;
+    if (!favourite_recover(path))
+        return false;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+    {
+        if (errno == ENOENT)
+        {
+            *found = false;
+            return true;
+        }
+        logf("favorite open failed: %s", path);
+        return false;
+    }
+
+    char buf[SEARCHSTR_SIZE];
+    struct favourite_match_context ctx = { name, false };
+    int rc = fast_readline(fd, buf, sizeof(buf), &ctx, favourite_match_line);
+    bool close_failed = close(fd) < 0;
+    if (rc < 0 || close_failed)
+    {
+        logf("favorite read failed: %s", path);
+        return false;
+    }
+
+    *found = ctx.found;
+    return true;
+}
+
+struct favourite_write_context
+{
+    int fd;
+    const char *name;
+    bool found;
+    bool failed;
+};
+
+static int favourite_copy_line(int line, char *buf, void *parameters)
+{
+    (void)line;
+    struct favourite_write_context *ctx = parameters;
+    if (!strcmp(buf, ctx->name))
+    {
+        ctx->found = true;
+        return 0;
+    }
+    if (buf[0] && fdprintf(ctx->fd, "%s\n", buf) <= 0)
+    {
+        ctx->failed = true;
+        return -1;
+    }
+    return 0;
+}
+
+static bool favourite_toggle(int tag, const char *name)
+{
+    const char *path = favourite_file(tag);
+    char temp[MAX_PATH], backup[MAX_PATH];
+    if (!path || !name || !name[0] || strchr(name, '\n') || strchr(name, '\r'))
+        return false;
+    if (!favourite_recover(path))
+        return false;
+
+    snprintf(temp, sizeof(temp), "%s.tmp", path);
+    snprintf(backup, sizeof(backup), "%s.bak", path);
+
+    int input_fd = open(path, O_RDONLY);
+    if (input_fd < 0 && errno != ENOENT)
+    {
+        logf("favorite open failed: %s", path);
+        return false;
+    }
+
+    int output_fd = open(temp, O_CREAT | O_TRUNC | O_WRONLY, 0666);
+    if (output_fd < 0)
+    {
+        if (input_fd >= 0)
+            close(input_fd);
+        logf("favorite temp open failed: %s", temp);
+        return false;
+    }
+
+    struct favourite_write_context ctx = { output_fd, name, false, false };
+    int rc = 0;
+    if (input_fd >= 0)
+    {
+        char buf[SEARCHSTR_SIZE];
+        rc = fast_readline(input_fd, buf, sizeof(buf), &ctx, favourite_copy_line);
+        if (close(input_fd) < 0)
+            ctx.failed = true;
+    }
+
+    if (rc >= 0 && !ctx.failed && !ctx.found
+        && fdprintf(output_fd, "%s\n", name) <= 0)
+        ctx.failed = true;
+
+    if (close(output_fd) < 0)
+        ctx.failed = true;
+
+    if (rc < 0 || ctx.failed)
+    {
+        remove(temp);
+        logf("favorite write failed: %s", path);
+        return false;
+    }
+
+    bool had_original = file_exists(path);
+    if (had_original && rename(path, backup) < 0)
+    {
+        remove(temp);
+        logf("favorite backup failed: %s", path);
+        return false;
+    }
+
+    if (rename(temp, path) < 0)
+    {
+        if (had_original && rename(backup, path) < 0)
+            logf("favorite restore failed: %s", path);
+        logf("favorite replace failed: %s", path);
+        return false;
+    }
+
+    if (had_original && remove(backup) < 0)
+        logf("favorite backup cleanup failed: %s", backup);
+
+    return true;
+}
+
+static int tagtree_find_artist_seek(const char *name, int *seek)
+{
+    struct tagcache_search tcs;
+    if (!name || !name[0])
+        return 0;
+    if (!tagcache_search(&tcs, tag_artist))
+        return -1;
+
+    char result[TAGCACHE_BUFSZ];
+    while (tagcache_get_next(&tcs, result, sizeof(result)))
+    {
+        if (!strcmp(result, name))
+        {
+            *seek = tcs.result_seek;
+            tagcache_search_finish(&tcs);
+            return 1;
+        }
+    }
+
+    tagcache_search_finish(&tcs);
+    return 0;
+}
+
+struct favourite_load_context
+{
+    struct tree_context *tree;
+    int tag;
+    int namebufused;
+    bool full;
+    bool failed;
+};
+
+static int favourite_load_line(int line, char *buf, void *parameters)
+{
+    (void)line;
+    struct favourite_load_context *ctx = parameters;
+    struct tree_context *c = ctx->tree;
+    if (!buf[0])
+        return 0;
+    if (ctx->tag == tag_album
+        && !strcmp(buf, str(LANG_TAGNAVI_UNTAGGED)))
+        return 0;
+
+    char result[TAGCACHE_BUFSZ];
+    bool found = false;
+    int result_seek = 0;
+    if (ctx->tag == tag_artist)
+    {
+        int rc = tagtree_find_artist_seek(buf, &result_seek);
+        if (rc < 0)
+        {
+            ctx->failed = true;
+            return -1;
+        }
+        found = rc > 0;
+    }
+    else
+    {
+        struct tagcache_search tcs;
+        if (!tagcache_search(&tcs, ctx->tag))
+        {
+            ctx->failed = true;
+            return -1;
+        }
+
+        struct tagcache_search_clause clause = {0};
+        clause.tag = ctx->tag;
+        clause.type = clause_is;
+        clause.source = source_constant;
+        clause.str = buf;
+
+        if (!tagcache_search_add_clause(&tcs, &clause))
+        {
+            tagcache_search_finish(&tcs);
+            ctx->failed = true;
+            return -1;
+        }
+
+        if (tagcache_get_next(&tcs, result, sizeof(result)))
+        {
+            result_seek = tcs.result_seek;
+            found = true;
+        }
+        tagcache_search_finish(&tcs);
+    }
+
+    if (found)
+    {
+        size_t len = strlen(buf) + 1;
+        if (current_entry_count >= c->cache.max_entries
+            || ctx->namebufused + len >= (size_t)c->cache.name_buffer_size)
+        {
+            ctx->full = true;
+            c->dirfull = true;
+            return -1;
+        }
+
+        struct tagentry *entries = core_get_data(c->cache.entries_handle);
+        struct tagentry *entry = &entries[current_entry_count];
+        char *name = (char *)core_get_data(c->cache.name_buffer_handle)
+                   + ctx->namebufused;
+        strmemccpy(name, buf, len);
+        entry->name = name;
+        entry->newtable = TABLE_NAVIBROWSE;
+        entry->extraseek = result_seek;
+        entry->customaction = ONPLAY_NO_CUSTOMACTION;
+        entry->album_name = NULL;
+        ctx->namebufused += len;
+        current_entry_count++;
+    }
+
+    return 0;
+}
+
+static int retrieve_favourite_entries(struct tree_context *c, int tag)
+{
+    const char *path = favourite_file(tag);
+    if (!path || !favourite_recover(path))
+    {
+        splash(HZ * 2, ID2P(LANG_FAILED));
+        return 0;
+    }
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+    {
+        if (errno == ENOENT)
+            return 0;
+        logf("favorite open failed: %s", path);
+        splash(HZ * 2, ID2P(LANG_FAILED));
+        return 0;
+    }
+
+    current_offset = 0;
+    current_entry_count = 0;
+    c->special_entry_count = 0;
+    c->dirfull = false;
+
+    struct favourite_load_context ctx = { c, tag, 0, false, false };
+    tree_lock_cache(c);
+    core_pin(tagtree_handle);
+    char buf[SEARCHSTR_SIZE];
+    int rc = fast_readline(fd, buf, sizeof(buf), &ctx, favourite_load_line);
+    bool close_failed = close(fd) < 0;
+    tree_unlock_cache(c);
+    core_unpin(tagtree_handle);
+
+    if ((rc < 0 && !ctx.full) || ctx.failed || close_failed)
+    {
+        logf("favorite list read failed: %s", path);
+        splash(HZ * 2, ID2P(LANG_FAILED));
+    }
+
+    return current_entry_count;
 }
 
 /* save to call without locking */
@@ -1446,6 +1801,7 @@ static void tagtree_unload(struct tree_context *c)
 static bool initialize_tagtree(void) /* also used when user selects 'Reload' in 'custom menu'*/
 {
     max_history_level = 0;
+    memset(current_name, 0, sizeof(current_name));
     format_count = 0;
     menu_count = 0;
     menu = NULL;
@@ -1467,15 +1823,13 @@ static bool initialize_tagtree(void) /* also used when user selects 'Reload' in 
         return false;
     }
 
+    if (rootmenu < 0)
+        rootmenu = 0;
+
     /* safety check since tree.c needs to cast tagentry to entry */
     if (sizeof(struct tagentry) != sizeof(struct entry))
         panicf("tagentry(%zu) and entry mismatch(%zu)",
                 sizeof(struct tagentry), sizeof(struct entry));
-
-    /* If no root menu is set, assume it's the first single menu
-     * we have. That shouldn't normally happen. */
-    if (rootmenu < 0)
-        rootmenu = 0;
 
     add_event(PLAYBACK_EVENT_TRACK_BUFFER, tagtree_buffer_event);
     add_event(PLAYBACK_EVENT_TRACK_FINISH, tagtree_track_finish_event);
@@ -1770,7 +2124,11 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
     {
         bool show_album_sorted = (tag == tag_album);
         bool show_shuffle_all = level == 1 && csi->tagorder[0] == tag_artist;
+        bool show_favourite_artist = tag == tag_album && level > 0
+                                  && csi->tagorder[level - 1] == tag_artist;
         int show_album_sorted_offset = (show_album_sorted ? 1 : 0);
+        int favourite_artist_offset = 2 + show_album_sorted_offset
+                                    + (show_shuffle_all ? 1 : 0);
         if (offset == 0 && show_album_sorted)
         {
             dptr->newtable = TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS;
@@ -1811,17 +2169,55 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
             current_entry_count++;
             c->special_entry_count++;
         }
+        if (show_favourite_artist && offset <= favourite_artist_offset)
+        {
+            bool is_favourite = false;
+            if (!favourite_contains(tag_artist, current_name[level],
+                                    &is_favourite))
+                splash(HZ * 2, ID2P(LANG_FAILED));
+
+            dptr->newtable = TABLE_FAVOURITE_TOGGLE;
+            dptr->name = ID2P((is_favourite
+                               ? LANG_TAGNAVI_REMOVE_FAVOURITE_ARTIST
+                               : LANG_TAGNAVI_ADD_FAVOURITE_ARTIST));
+            dptr->extraseek = tag_artist;
+            dptr->customaction = ONPLAY_NO_CUSTOMACTION;
+            dptr++;
+            current_entry_count++;
+            c->special_entry_count++;
+        }
 
         total_count += 2;
         if (show_album_sorted)
             total_count++;
         if (show_shuffle_all)
             total_count++;
+        if (show_favourite_artist)
+            total_count++;
     }
     else if (c->currtable == TABLE_NAVIBROWSE && tag == tag_title && level > 0
-             && csi->tagorder[level - 1] == tag_album && !csi->hide_special)
+             && csi->tagorder[level - 1] == tag_album && !csi->hide_special
+             && strcmp(current_name[level], str(LANG_TAGNAVI_UNTAGGED)))
     {
-        if (offset == 0)
+        if (offset <= 0)
+        {
+            bool is_favourite = false;
+            if (!favourite_contains(tag_album, current_name[level],
+                                    &is_favourite))
+                splash(HZ * 2, ID2P(LANG_FAILED));
+
+            dptr->newtable = TABLE_FAVOURITE_TOGGLE;
+            dptr->name = ID2P((is_favourite
+                               ? LANG_TAGNAVI_REMOVE_FAVOURITE_ALBUM
+                               : LANG_TAGNAVI_ADD_FAVOURITE_ALBUM));
+            dptr->extraseek = tag_album;
+            dptr->customaction = ONPLAY_NO_CUSTOMACTION;
+            dptr++;
+            current_entry_count++;
+            c->special_entry_count++;
+        }
+
+        if (offset <= 1)
         {
             dptr->newtable = TABLE_ALBUM_SHUFFLE;
             dptr->name = ID2P(LANG_TAGNAVI_SHUFFLE_ALL_TRACKS);
@@ -1831,7 +2227,7 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
             current_entry_count++;
             c->special_entry_count++;
         }
-        total_count++;
+        total_count += 2;
     }
 
     while (tagcache_get_next(&tcs, tcs_buf, tcs_bufsz))
@@ -2065,6 +2461,7 @@ static int load_root(struct tree_context *c)
 {
     struct tagentry *dptr = core_get_data(c->cache.entries_handle);
     int i;
+    int playback_history = -1;
 
     tc = c;
     c->currtable = TABLE_ROOT;
@@ -2075,11 +2472,16 @@ static int load_root(struct tree_context *c)
     if (menu == NULL)
         return 0;
 
-    if (menu->itemcount > c->cache.max_entries)
+    if (menu->itemcount + 2 > c->cache.max_entries)
             panicf("%s tree_cache too small", __func__);
 
     for (i = 0; i < menu->itemcount; i++)
     {
+        if (!strcmp(menu->items[i]->_name, "Playback History"))
+        {
+            playback_history = i;
+            continue;
+        }
 
         dptr->name = (char*)menu->items[i]->name;
 
@@ -2114,6 +2516,26 @@ static int load_root(struct tree_context *c)
         }
 
         dptr++;
+    }
+
+    dptr->name = ID2P(LANG_TAGNAVI_FAVOURITE_ARTISTS);
+    dptr->newtable = TABLE_FAVOURITE_ARTISTS;
+    dptr->extraseek = 0;
+    dptr->customaction = ONPLAY_NO_CUSTOMACTION;
+    dptr++;
+    dptr->name = ID2P(LANG_TAGNAVI_FAVOURITE_ALBUMS);
+    dptr->newtable = TABLE_FAVOURITE_ALBUMS;
+    dptr->extraseek = 0;
+    dptr->customaction = ONPLAY_NO_CUSTOMACTION;
+    dptr++;
+    i += 2;
+
+    if (playback_history >= 0)
+    {
+        dptr->name = (char *)menu->items[playback_history]->name;
+        dptr->newtable = TABLE_ROOT;
+        dptr->extraseek = menu->items[playback_history]->link;
+        dptr->customaction = ONPLAY_NO_CUSTOMACTION;
     }
 
     current_offset = 0;
@@ -2165,6 +2587,14 @@ int tagtree_load(struct tree_context* c)
             cpu_boost(true);
             count = retrieve_entries(c, 0, true);
             cpu_boost(false);
+            break;
+
+        case TABLE_FAVOURITE_ARTISTS:
+            count = retrieve_favourite_entries(c, tag_artist);
+            break;
+
+        case TABLE_FAVOURITE_ALBUMS:
+            count = retrieve_favourite_entries(c, tag_album);
             break;
 
         default:
@@ -2369,6 +2799,16 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
                     }
                 }
             }
+            else if (newextra == TABLE_FAVOURITE_ARTISTS
+                     || newextra == TABLE_FAVOURITE_ALBUMS)
+            {
+                csi = newextra == TABLE_FAVOURITE_ARTISTS
+                    ? &favourite_artist_search : &favourite_album_search;
+                c->currextra = 0;
+                strmemccpy(current_title[0],
+                           P2STR((unsigned char *)dptr->name),
+                           sizeof(current_title[0]));
+            }
             c->currtable = newextra;
 
             break;
@@ -2377,6 +2817,24 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
         case TABLE_ALBUM_SHUFFLE:
+        case TABLE_FAVOURITE_ARTISTS:
+        case TABLE_FAVOURITE_ALBUMS:
+            if (newextra == TABLE_FAVOURITE_TOGGLE)
+            {
+                if (c->currextra < 0
+                    || (unsigned)c->currextra >= ARRAYLEN(current_name)
+                    || !favourite_toggle(seek, current_name[c->currextra]))
+                {
+                    splash(HZ * 2, ID2P(LANG_FAILED));
+                    c->dirlevel--;
+                    break;
+                }
+
+                c->dirlevel--;
+                rc = GO_TO_FILEBROWSER;
+                break;
+            }
+
             if (newextra == TABLE_PLAYTRACK)
             {
                 adjust_selection = false;
@@ -2395,6 +2853,20 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
                 break;
             }
 
+            if (newextra == TABLE_NAVIBROWSE && seek >= 0
+                && csi->tagorder[c->currextra] == tag_artist)
+            {
+                int artist_seek_rc = tagtree_find_artist_seek(
+                    P2STR((unsigned char *)dptr->name), &seek);
+                if (artist_seek_rc != 1)
+                {
+                    splash(HZ * 2, ID2P((artist_seek_rc < 0
+                                        ? LANG_TAGCACHE_BUSY : LANG_FAILED)));
+                    c->dirlevel--;
+                    break;
+                }
+            }
+
             c->currtable = newextra;
             csi->result_seek[c->currextra] = seek;
             if (c->currextra < csi->tagorder_count-1)
@@ -2407,6 +2879,8 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
             logf("%s (NAVI/ALLSUB) current title %s", __func__, name);
             /* Update the statusbar title */
             strmemccpy(current_title[c->currextra], name, sizeof(current_title[0]));
+            strmemccpy(current_name[c->currextra], name,
+                       sizeof(current_name[0]));
             break;
 
         default:
@@ -2516,10 +2990,13 @@ static bool* fill_random_playlist_indexes(bool *bool_array, size_t arr_sz,
 
 static bool insert_all_playlist(struct tree_context *c,
                                 const char* playlist, bool new_playlist,
-                                int position, bool queue)
+                                int position, bool queue,
+                                int *track_count, int *start_index)
 {
     struct tagcache_search tcs;
-    int n;
+    int n = 0;
+    int entry_count = c->filesindir;
+    int selected_track_index = 0;
     int fd = -1;
     unsigned long last_tick;
     int slots_remaining = 0;
@@ -2529,6 +3006,28 @@ static bool insert_all_playlist(struct tree_context *c,
     struct playlist_insert_context context;
 
     cpu_boost(true);
+
+    for (int i = 0; i < entry_count; i++)
+    {
+        struct tagentry *entry = tagtree_get_entry(c, i);
+        if (!entry)
+        {
+            cpu_boost(false);
+            return false;
+        }
+
+        if (entry->newtable == TABLE_PLAYTRACK)
+        {
+            if (i < c->selected_item)
+                selected_track_index++;
+            n++;
+        }
+    }
+
+    if (track_count)
+        *track_count = n;
+    if (start_index)
+        *start_index = selected_track_index;
 
     if (!tagcache_search(&tcs, tag_filename))
     {
@@ -2565,7 +3064,6 @@ static bool insert_all_playlist(struct tree_context *c,
 
     last_tick = current_tick + HZ/2; /* Show splash after 0.5 seconds have passed */
     splash_progress_set_delay(HZ / 2); /* wait 1/2 sec before progress */
-    n = c->filesindir;
 
     if (playlist == NULL)
     {
@@ -2595,53 +3093,19 @@ static bool insert_all_playlist(struct tree_context *c,
     }
 
     bool exit_loop_now = false;
-    for (int i = 0; i < n; i++)
+    int processed = 0;
+    for (int i = 0; i < entry_count; i++)
     {
         if (TIME_AFTER(current_tick, last_tick + HZ/4))
         {
             /* (voiced) */
-            splash_progress(i, n, "%s (%s)", str(LANG_WAIT), str(LANG_OFF_ABORT));
+            splash_progress(processed, n, "%s (%s)", str(LANG_WAIT), str(LANG_OFF_ABORT));
             if (action_userabort(TIMEOUT_NOBLOCK))
             {
                 exit_loop_now = true;
                 break;
             }
             last_tick = current_tick;
-        }
-
-        if (playlist == NULL)
-        {
-            if (fill_randomly)
-            {
-                int remaining_tracks = n - i;
-                if (remaining_tracks > slots_remaining)
-                {
-                    if (rand_bool_array)
-                    {
-                        /* Skip the track if rand_bool_array[i] is FALSE */
-                        if (!rand_bool_array[i])
-                            continue;
-                    }
-                    else
-                    {
-                        /* Generate random value between 0 and remaining_tracks - 1 */
-                        int selrange = RAND_MAX / remaining_tracks; /* Improve distribution */
-                        int random;
-
-                        for (int r = 0; r < 0x0FFF; r++) /* limit loops */
-                        {
-                            random = rand() / selrange;
-                            if (random < remaining_tracks)
-                                break;
-                            else
-                                random = 0;
-                        }
-                        /* Skip the track if random >= slots_remaining */
-                        if (random >= slots_remaining)
-                            continue;
-                    }
-                }
-            }
         }
 
         struct tagentry *entry = tagtree_get_entry(c, i);
@@ -2652,6 +3116,42 @@ static bool insert_all_playlist(struct tree_context *c,
         {
             exit_loop_now = true;
             break;
+        }
+
+        if (entry->newtable != TABLE_PLAYTRACK)
+            continue;
+
+        int track_index = processed++;
+        if (playlist == NULL && fill_randomly)
+        {
+            int remaining_tracks = n - track_index;
+            if (remaining_tracks > slots_remaining)
+            {
+                if (rand_bool_array)
+                {
+                    /* Skip the track if rand_bool_array[track_index] is FALSE */
+                    if (!rand_bool_array[track_index])
+                        continue;
+                }
+                else
+                {
+                    /* Generate random value between 0 and remaining_tracks - 1 */
+                    int selrange = RAND_MAX / remaining_tracks; /* Improve distribution */
+                    int random;
+
+                    for (int r = 0; r < 0x0FFF; r++) /* limit loops */
+                    {
+                        random = rand() / selrange;
+                        if (random < remaining_tracks)
+                            break;
+                        else
+                            random = 0;
+                    }
+                    /* Skip the track if random >= slots_remaining */
+                    if (random >= slots_remaining)
+                        continue;
+                }
+            }
         }
 
         if (!tagcache_retrieve(&tcs, entry->extraseek, tcs.type, buf, sizeof buf))
@@ -2756,7 +3256,8 @@ static bool tagtree_insert_selection(int position, bool queue,
     {
         if (tc->filesindir <= 0)
             splash(HZ, ID2P(LANG_END_PLAYLIST));
-        else if (!insert_all_playlist(tc, playlist, new_playlist, position, queue))
+        else if (!insert_all_playlist(tc, playlist, new_playlist, position, queue,
+                                      NULL, NULL))
             splash(HZ*2, ID2P(LANG_FAILED));
     }
 
@@ -2857,7 +3358,8 @@ int tagtree_add_to_playlist(const char* playlist, bool new_playlist)
 static int tagtree_play_folder(struct tree_context* c)
 {
     logf( "%s", __func__);
-    int start_index = c->selected_item;
+    int start_index;
+    int n;
 
     if (playlist_create(NULL, NULL) < 0)
     {
@@ -2865,10 +3367,10 @@ static int tagtree_play_folder(struct tree_context* c)
         return -1;
     }
 
-    if (!insert_all_playlist(c, NULL, false, PLAYLIST_INSERT_LAST, false))
+    if (!insert_all_playlist(c, NULL, false, PLAYLIST_INSERT_LAST, false,
+                             &n, &start_index))
         return -2;
 
-    int n = c->filesindir;
     bool has_playlist_been_randomized = n > playlist_get_current()->max_playlist_size;
     if (has_playlist_been_randomized)
     {
@@ -2950,6 +3452,8 @@ char *tagtree_get_title(struct tree_context* c)
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
         case TABLE_ALBUM_SHUFFLE:
+        case TABLE_FAVOURITE_ARTISTS:
+        case TABLE_FAVOURITE_ALBUMS:
             logf("%s (NAVI/ALLSUB) idx: %d %s", __func__,
                  c->currextra, current_title[c->currextra]);
             return current_title[c->currextra];
@@ -2964,7 +3468,16 @@ int tagtree_get_attr(struct tree_context* c)
     switch (c->currtable)
     {
         case TABLE_NAVIBROWSE:
-            if (tagtree_get_entry(c, c->selected_item)->newtable == TABLE_ALBUM_SHUFFLE)
+        {
+            struct tagentry *entry = tagtree_get_entry(c, c->selected_item);
+            if (!entry)
+            {
+                attr = ATTR_DIRECTORY;
+                break;
+            }
+
+            if (entry->newtable == TABLE_ALBUM_SHUFFLE
+                || entry->newtable == TABLE_FAVOURITE_TOGGLE)
                 attr = ATTR_DIRECTORY;
             else if (csi->tagorder[c->currextra] == tag_title
                 || csi->tagorder[c->currextra] == tag_virt_basename)
@@ -2972,6 +3485,7 @@ int tagtree_get_attr(struct tree_context* c)
             else
                 attr = ATTR_DIRECTORY;
             break;
+        }
 
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:

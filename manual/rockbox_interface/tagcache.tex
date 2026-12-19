@@ -29,7 +29,12 @@ browsing the database. Artist names are trimmed and duplicate names are ignored.
 The Artist browser provides a \setting{[Shuffle all tracks]} option to play
 all tracks for the selected artist in shuffled order. The track list for an
 album also provides \setting{[Shuffle all tracks]} to play that album's tracks
-in shuffled order.
+in shuffled order. The artist's album list and an album's track list include
+an add/remove favourite option. Favourite Artists and Favourite Albums menus
+are available from the Database menu. The lists are stored in
+\fname{/.rockbox/favourite\_artists.txt} and
+\fname{/.rockbox/favourite\_albums.txt}, and remain across database
+reinitialization.
 
 The database format must be rebuilt to use multiple-artist browsing. Use
 \setting{Initialize Now}; this removes runtime database information as well.

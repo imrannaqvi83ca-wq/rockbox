@@ -1,60 +1,80 @@
 # Agent Context: Rockbox iPod 6G
 
-This checkout is being customized and tested for the iPod 6G/Classic (`ipod6g`).
-The active user goals are multi-artist database browsing, an artist-level
-shuffle-all action, and the iRB_Classic theme as the simulator default.
+This checkout is customized and tested for the iPod 6G/Classic (`ipod6g`).
+Branch `multi-artist-support` tracks `origin/multi-artist-support` on top of
+upstream commit `d9a4405886`.
 
-## Changes to preserve
+For full history, architecture notes, edge cases, and build timestamps, read
+[docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md).
 
-- `apps/tagcache.c` and `apps/tagcache.h` add multi-artist parsing, indexing,
-  and filtering. Separators include `/`, comma, semicolon, `&`, standalone
-  case-insensitive `and`, and `feat`/`ft` with an optional period. Duplicate
-  artist names are ignored. The tagcache format magic is `0x54434811`;
-  rebuild the database after tagcache format changes.
-- `apps/tagnavi.config` routes Artist browsing and search through `artist`
-  rather than `canonicalartist`, so secondary artists appear in the browser.
-- `apps/tagtree.c` adds `[Shuffle all tracks]` to an artist's child listing.
-  It uses `TABLE_ALLSUBENTRIES` and the shuffle custom action to play all tracks
-  matching that artist. The English label is in `apps/lang/english.lang`.
-- `manual/rockbox_interface/tagcache.tex` documents the separators, database
-  rebuild requirement, and artist shuffle option.
+## Committed changes on `multi-artist-support`
 
-These are intentional, currently uncommitted changes. Inspect `git status`
-before editing and do not revert unrelated or existing worktree changes.
+- `03835d1261` (`multi-artist and [Shuffle all tracks] in artist`):
+  - `apps/tagcache.c` and `apps/tagcache.h`: multi-artist parsing, indexing
+    (`tag_artistlist` / `database_23.tcd`, separator `'\x1f'`), and filtering.
+    Tagcache magic bumped to `0x54434811`; database must be rebuilt.
+  - `apps/tagnavi.config`: routes Artist browsing/search through `artist`
+    instead of `canonicalartist`.
+  - `apps/tagtree.c` and `apps/lang/english.lang`: adds
+    `[Shuffle all tracks]` in an artist's child listing using
+    `TABLE_ALLSUBENTRIES` and `ONPLAY_CUSTOMACTION_SHUFFLE_SONGS`.
+  - `manual/rockbox_interface/tagcache.tex`: documents multi-artist rules,
+    rebuild requirement, and artist shuffle.
+  - `wps/iRB_Classic.ipod6g.{wps,sbs,fms}`, `wps/iRB_Classic/*`,
+    `backdrops/iRB_Classic.bmp`, and `wps/WPSLIST`: adds the `iRB_Classic`
+    theme (CC BY-SA 3.0 from `anirudhra/rockbox_themes`; keep attribution).
+- `62808c6761` (`scroll bar on right and shuffle album songs`):
+  - `apps/tagtree.c`: adds `TABLE_ALBUM_SHUFFLE` so album track lists also
+    include `[Shuffle all tracks]`.
+  - `manual/rockbox_interface/tagcache.tex`: documents album shuffle.
+  - `wps/WPSLIST` and `wps/wpsbuild.pl`: adds `Scrollbar` support and sets
+    `scrollbar: right` for `iRB_Classic`.
 
-## Simulator setup
+## Uncommitted work in progress (do not revert)
 
-- Simulator build and disk: `build-ipod6g-sim/` and
-  `build-ipod6g-sim/simdisk/`.
-- The simulator disk's `Music` entry links to the user's external music
-  library. Do not modify or remove that library.
-- The iRB_Classic theme source is in `wps/iRB_Classic.ipod6g.wps`,
-  `wps/iRB_Classic.ipod6g.sbs`, `wps/iRB_Classic.ipod6g.fms`,
-  `wps/iRB_Classic/`, and
-  `backdrops/iRB_Classic.bmp`; `wps/WPSLIST` registers it for build packaging.
-  The customized WPS and background match the versions copied from the iPod.
-- The simulator disk under `build-ipod6g-sim/simdisk/.rockbox/` still has local
-  theme settings and font assets; `config.cfg` selects the theme. The custom
-  Ubuntu, Inter, Noto Sans, and SF font sources are not included in the source
-  tree because their source/license files are unavailable here. The simulator
-  has the compiled `.fnt` files locally; a clean WPS packaging run generates
-  the theme skins/assets but reports missing font-source warnings, so those
-  fonts must be installed separately for the exact typography.
-- The theme comes from `anirudhra/rockbox_themes` and is CC BY-SA 3.0. Preserve
-  its attribution/license notices if moving or modifying those assets; the
-  source WPS/SBS/FMS files retain the original attribution.
-- The attached iPod was treated as read-only. Its custom menu file
-  `tagnavi_user.config`, edited `wps/iRB_Classic.wps`, and customized
-  `wps/iRB_Classic/iRB_Classic_bg.bmp` were copied into the simulator. The user
-  menu file is loaded in place of stock `tagnavi.config`; it retains the
-  multi-artist `Artist -> artist` route. Other compared theme files matched, so
-  the simulator's existing config and FMS setting were preserved.
-- Start the simulator from `build-ipod6g-sim/` with `./rockboxui`. Check whether
-  an instance is already running before launching another.
+The following uncommitted edits implement persistent **Favourite Artists** and
+**Favourite Albums**:
+
+- `apps/tagcache.c`: pads `tag_artistlist` (`database_23.tcd`) entries to
+  `TAGFILE_ENTRY_CHUNK_LENGTH` (8 bytes) in `build_index()` and rejects
+  misaligned non-filename tags in `do_load_ramcache()` (falling back to disk
+  lookups on older unaligned databases). Fixes mixed-up artist album lists
+  caused by RAM cache offset drift when `tagcache_ram: on`.
+- `apps/lang/english.lang`: adds 6 `LANG_TAGNAVI_*FAVOURITE*` strings.
+- `apps/tagtree.c`: adds `TABLE_FAVOURITE_ARTISTS`, `TABLE_FAVOURITE_ALBUMS`,
+  `TABLE_FAVOURITE_TOGGLE`, file persistence in
+  `/.rockbox/favourite_artists.txt` and `/.rockbox/favourite_albums.txt` with
+  atomic `.tmp`/`.bak` replacement and recovery, `current_name[]`,
+  `tagtree_find_artist_seek()`, add/remove toggles in artist album lists and
+  non-`[Untagged]` album track lists, and two root Database menu entries
+  appended in `load_root()`.
+- `manual/rockbox_interface/tagcache.tex`: documents the favourite menus and
+  backing files.
+
+Always inspect `git status` and `git diff` before editing, and preserve
+existing worktree changes.
+
+## Simulator and environment rules
+
+- Simulator build: `build-ipod6g-sim/` (binary `./rockboxui`). Check whether
+  it is already running before launching another.
+- Simulator disk: `build-ipod6g-sim/simdisk/`.
+- `build-ipod6g-sim/simdisk/Music` symlinks to `/home/imran/music-sync`. Do
+  **not** modify or delete anything in that external library.
+- `build-ipod6g-sim/simdisk/.rockbox/tagnavi_user.config` overrides stock
+  `tagnavi.config`; it preserves `"Artist" -> artist -> album -> title` and
+  also contains separate runtime `"Playback History"` score-based favourite
+  entries (`playcount > "3" & autoscore > "85"`).
+- `build-ipod6g-sim/simdisk/.rockbox/config.cfg` selects `iRB_Classic` with
+  `scrollbar: right`, `statusbar: off`, and `20-SFCompactText-SemiBold.fnt`.
+  Source/license files for Ubuntu, Inter, Noto Sans, and SF fonts are not in
+  the repo; compiled `.fnt` files live locally in `simdisk/.rockbox/fonts/`.
+- The attached iPod was treated as read-only when copying
+  `tagnavi_user.config`, `iRB_Classic.wps`, and `iRB_Classic_bg.bmp`.
 
 ## Build and verification
 
-From the repository root:
+From `/home/imran/work/rockbox`:
 
 ```sh
 make -C build-ipod6g -j2
@@ -62,12 +82,12 @@ make -C build-ipod6g-sim -j2
 make -C build-database -j2
 ```
 
-The host database tool is `build-database/database.ipod6g`; run it from a DAP
-root containing `.rockbox` to build or refresh that root's database. The latest
-verification built the firmware, simulator, and database tool; tested `and`
-splitting and word boundaries with a temporary tagged track; and confirmed in
-the simulator that `[Shuffle all tracks]` starts a four-track shuffled playlist
-and that iRB_Classic loads on the menu and Now Playing screens.
-
-The current simulator library previously indexed 421 audio tracks; the
-additional `.txt` file in the music tree is not an audio track.
+- `build-ipod6g/rockbox.ipod`, `build-ipod6g-sim/rockboxui`, and
+  `build-database/database.ipod6g` were all rebuilt on `2026-12-19` with the
+  `apps/tagcache.c` `tag_artistlist` alignment fix.
+- `simdisk/.rockbox/database_idx.tcd` has magic `0x54434811` (11982 entries,
+  updated `2026-12-19 00:24`), but its `database_23.tcd` is unaligned from
+  before the fix — rebuild the database with `Initialize Now` or
+  `build-database/database.ipod6g` to re-enable RAM cache safely.
+- `simdisk/.rockbox/favourite_artists.txt` and `favourite_albums.txt` do not
+  exist yet; favourites still need simulator testing before committing.

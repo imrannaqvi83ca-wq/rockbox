@@ -2277,6 +2277,90 @@
   </voice>
 </phrase>
 <phrase>
+  id: LANG_TAGNAVI_FAVOURITE_ARTISTS
+  desc: Favourite artists menu in the database
+  user: core
+  <source>
+    *: "Favourite Artists"
+  </source>
+  <dest>
+    *: "Favourite Artists"
+  </dest>
+  <voice>
+    *: "Favourite Artists"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_TAGNAVI_FAVOURITE_ALBUMS
+  desc: Favourite albums menu in the database
+  user: core
+  <source>
+    *: "Favourite Albums"
+  </source>
+  <dest>
+    *: "Favourite Albums"
+  </dest>
+  <voice>
+    *: "Favourite Albums"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_TAGNAVI_ADD_FAVOURITE_ARTIST
+  desc: Add selected artist to favourites
+  user: core
+  <source>
+    *: "[Add to favourite artist]"
+  </source>
+  <dest>
+    *: "[Add to favourite artist]"
+  </dest>
+  <voice>
+    *: "Add to favourite artist"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_TAGNAVI_REMOVE_FAVOURITE_ARTIST
+  desc: Remove selected artist from favourites
+  user: core
+  <source>
+    *: "[Remove from favourite artist]"
+  </source>
+  <dest>
+    *: "[Remove from favourite artist]"
+  </dest>
+  <voice>
+    *: "Remove from favourite artist"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_TAGNAVI_ADD_FAVOURITE_ALBUM
+  desc: Add selected album to favourites
+  user: core
+  <source>
+    *: "[Add to favourite album]"
+  </source>
+  <dest>
+    *: "[Add to favourite album]"
+  </dest>
+  <voice>
+    *: "Add to favourite album"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_TAGNAVI_REMOVE_FAVOURITE_ALBUM
+  desc: Remove selected album from favourites
+  user: core
+  <source>
+    *: "[Remove from favourite album]"
+  </source>
+  <dest>
+    *: "[Remove from favourite album]"
+  </dest>
+  <voice>
+    *: "Remove from favourite album"
+  </voice>
+</phrase>
+<phrase>
   id: LANG_DISPLAY
   desc: in settings_menu()
   user: core

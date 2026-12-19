@@ -3772,11 +3772,22 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                 }
 
                 /* Write to index file. */
+                int length = entry.tag_length[index_type];
                 idxbuf[j].tag_seek[index_type] = lseek(fd, 0, SEEK_CUR);
-                fe.tag_length = entry.tag_length[index_type];
+                fe.tag_length = length;
+                if (index_type != tag_filename &&
+                    (fe.tag_length + sizeof(struct tagfile_entry))
+                        % TAGFILE_ENTRY_CHUNK_LENGTH)
+                {
+                    fe.tag_length += TAGFILE_ENTRY_CHUNK_LENGTH -
+                        ((fe.tag_length + sizeof(struct tagfile_entry))
+                         % TAGFILE_ENTRY_CHUNK_LENGTH);
+                }
                 fe.idx_id = tcmh.tch.entry_count + i + j;
                 write_tagfile_entry(fd, &fe);
-                write(fd, build_idx_buf, fe.tag_length);
+                write(fd, build_idx_buf, length);
+                if (fe.tag_length - length > 0)
+                    write(fd, "XXXXXXXX", fe.tag_length - length);
                 tempbufidx++;
 
                 /* Skip to next. */
@@ -5195,6 +5206,15 @@ static bool do_load_ramcache(void)
                          idx->tag_seek[tag], (long) pos);
                     goto failure;
                 }
+            }
+
+            if (tag != tag_filename &&
+                (char *)fe - tcramcache.hdr->tags[tag] != pos)
+            {
+                logf("misaligned ramcache entry: tag=%d ram=%ld file=%ld",
+                     tag, (long)((char *)fe - tcramcache.hdr->tags[tag]),
+                     (long)pos);
+                goto failure;
             }
 
             /* We have a special handling for the filename tags; neither the
