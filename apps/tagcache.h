@@ -49,6 +49,7 @@ enum tag_type { tag_artist = 0, tag_album, tag_genre, tag_title,
 
 #define TAGCACHE_MAX_FILTERS 4
 #define TAGCACHE_MAX_CLAUSES 32
+#define TAGCACHE_MAX_EXTRA_TAGS 2
 
 /* Tag to be used on untagged files. */
 #define UNTAGGED "<Untagged>"
@@ -121,6 +122,7 @@ struct tagcache_seeklist_entry {
     int32_t seek;
     int32_t flag;
     int32_t idx_id;
+    int32_t extra_seek[TAGCACHE_MAX_EXTRA_TAGS];
 };
 
 struct tagcache_search {
@@ -138,6 +140,8 @@ struct tagcache_search {
     int seek_pos;
     long position;
     int entry_count;
+    int extra_tag[TAGCACHE_MAX_EXTRA_TAGS];
+    int32_t extra_seek[TAGCACHE_MAX_EXTRA_TAGS];
     bool valid;
     bool initialized;
     uint32_t *unique_list;
@@ -169,6 +173,8 @@ bool tagcache_find_index(struct tagcache_search *tcs, const char *filename);
 bool tagcache_check_clauses(struct tagcache_search *tcs,
                             struct tagcache_search_clause **clause, int count);
 bool tagcache_search(struct tagcache_search *tcs, int tag);
+bool tagcache_search_set_extra_tags(struct tagcache_search *tcs,
+                                    int tag1, int tag2);
 void tagcache_search_set_uniqbuf(struct tagcache_search *tcs,
                                  void *buffer, long length);
 bool tagcache_search_add_filter(struct tagcache_search *tcs,
@@ -178,6 +184,9 @@ bool tagcache_search_add_clause(struct tagcache_search *tcs,
 bool tagcache_get_next(struct tagcache_search *tcs, char *buf, long size);
 bool tagcache_retrieve(struct tagcache_search *tcs, int idxid, 
                        int tag, char *buf, long size);
+bool tagcache_retrieve_pair(struct tagcache_search *tcs, int idxid,
+                            int tag1, char *buf1, long size1,
+                            int tag2, char *buf2, long size2);
 void tagcache_search_finish(struct tagcache_search *tcs);
 long tagcache_get_numeric(const struct tagcache_search *tcs, int tag);
 long tagcache_increase_serial(void);

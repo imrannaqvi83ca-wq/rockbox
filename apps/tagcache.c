@@ -1670,6 +1670,15 @@ static bool add_uniqbuf(struct tagcache_search *tcs, uint32_t id)
     return true;
 }
 
+static void set_extra_seeks(struct tagcache_search *tcs,
+                            struct tagcache_seeklist_entry *seeklist,
+                            const struct index_entry *idx)
+{
+    for (int i = 0; i < TAGCACHE_MAX_EXTRA_TAGS; i++)
+        seeklist->extra_seek[i] = tcs->extra_tag[i] >= 0
+                                ? idx->tag_seek[tcs->extra_tag[i]] : -1;
+}
+
 static bool read_tag_seek(struct tagcache_search *tcs, int tag, int seek,
                           char *buf, long bufsz)
 {
@@ -1812,6 +1821,7 @@ static bool build_lookup_list(struct tagcache_search *tcs)
             seeklist->seek = idx->tag_seek[tcs->type];
             seeklist->flag = idx->flag;
             seeklist->idx_id = i;
+            set_extra_seeks(tcs, seeklist, idx);
             tcs->seek_list_count++;
         }
 
@@ -1864,6 +1874,7 @@ static bool build_lookup_list(struct tagcache_search *tcs)
         seeklist->seek = entry.tag_seek[tcs->type];
         seeklist->flag = entry.flag;
         seeklist->idx_id = i;
+        set_extra_seeks(tcs, seeklist, &entry);
         tcs->seek_list_count++;
 
         yield();
@@ -1884,6 +1895,8 @@ bool tagcache_search(struct tagcache_search *tcs, int tag)
      * the whole commit, and the caller may be the audio thread. Callers
      * treat false as the database being busy. */
     memset(tcs, 0, sizeof(struct tagcache_search));
+    for (i = 0; i < TAGCACHE_MAX_EXTRA_TAGS; i++)
+        tcs->extra_tag[i] = -1;
     if (read_lock || tc_stat.commit_step > 0 || !tc_stat.ready)
         return false;
 
@@ -1937,6 +1950,21 @@ bool tagcache_search(struct tagcache_search *tcs, int tag)
     tcs->initialized = true;
     write_lock++;
 
+    return true;
+}
+
+bool tagcache_search_set_extra_tags(struct tagcache_search *tcs,
+                                    int tag1, int tag2)
+{
+    if (!tcs->initialized || !tcs->valid || tcs->seek_pos != 0
+        || tcs->list_position != 0 || tcs->seek_list_count != 0
+        || !TAGCACHE_IS_NUMERIC(tcs->type)
+        || tag1 < 0 || tag1 >= TAG_COUNT || TAGCACHE_IS_NUMERIC(tag1)
+        || tag2 < 0 || tag2 >= TAG_COUNT || TAGCACHE_IS_NUMERIC(tag2))
+        return false;
+
+    tcs->extra_tag[0] = tag1;
+    tcs->extra_tag[1] = tag2;
     return true;
 }
 
@@ -2052,6 +2080,8 @@ static bool get_next(struct tagcache_search *tcs, bool is_numeric, char *buf, lo
 #endif
         tcs->position = seeklist->seek;
         tcs->idx_id = seeklist->idx_id;
+        for (int i = 0; i < TAGCACHE_MAX_EXTRA_TAGS; i++)
+            tcs->extra_seek[i] = seeklist->extra_seek[i];
         tcs->list_position++;
     }
     else
@@ -2063,6 +2093,8 @@ static bool get_next(struct tagcache_search *tcs, bool is_numeric, char *buf, lo
         }
 
         tcs->entry_count--;
+        for (int i = 0; i < TAGCACHE_MAX_EXTRA_TAGS; i++)
+            tcs->extra_seek[i] = -1;
     }
 
     tcs->result_seek = tcs->position;
@@ -2187,6 +2219,21 @@ bool tagcache_retrieve(struct tagcache_search *tcs, int idxid,
         return false;
 
     return retrieve(tcs, IF_DIRCACHE(idxid,) &idx, tag, buf, size);
+}
+
+bool tagcache_retrieve_pair(struct tagcache_search *tcs, int idxid,
+                            int tag1, char *buf1, long size1,
+                            int tag2, char *buf2, long size2)
+{
+    struct index_entry idx;
+
+    *buf1 = '\0';
+    *buf2 = '\0';
+    if (!get_index(tcs->masterfd, idxid, &idx, true))
+        return false;
+
+    return retrieve(tcs, IF_DIRCACHE(idxid,) &idx, tag1, buf1, size1)
+        && retrieve(tcs, IF_DIRCACHE(idxid,) &idx, tag2, buf2, size2);
 }
 
 void tagcache_search_finish(struct tagcache_search *tcs)

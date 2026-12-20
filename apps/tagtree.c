@@ -2046,19 +2046,109 @@ static bool store_composite_album_entry(struct tree_context *c,
     return true;
 }
 
+struct composite_album_pair
+{
+    int album_seek;
+    int artist_seek;
+    int idx_id;
+};
+
+static int composite_album_pair_by_tags(const void *left, const void *right)
+{
+    const struct composite_album_pair *a = left;
+    const struct composite_album_pair *b = right;
+
+    if (a->album_seek != b->album_seek)
+        return a->album_seek < b->album_seek ? -1 : 1;
+    if (a->artist_seek != b->artist_seek)
+        return a->artist_seek < b->artist_seek ? -1 : 1;
+    return a->idx_id < b->idx_id ? -1 : a->idx_id > b->idx_id;
+}
+
+static int composite_album_pair_by_album_order(const void *left,
+                                               const void *right)
+{
+    const struct composite_album_pair *a = left;
+    const struct composite_album_pair *b = right;
+
+    if (a->album_seek != b->album_seek)
+        return a->album_seek < b->album_seek ? -1 : 1;
+    return a->idx_id < b->idx_id ? -1 : a->idx_id > b->idx_id;
+}
+
 static int retrieve_composite_albums(struct tree_context *c, int offset)
 {
-    struct tagcache_search albums;
-    struct tagcache_search artists;
+    struct tagcache_search tracks;
+    char track_buf[16];
     char album_buf[TAGCACHE_BUFSZ];
     char artist_buf[TAGCACHE_BUFSZ];
-    char first_artist_buf[TAGCACHE_BUFSZ];
+    struct composite_album_pair *pairs = NULL;
+    int pair_handle = -1;
+    int pair_capacity;
+    int pair_count = 0;
     int total_count = 0;
     int namebufused = 0;
     bool can_store = true;
+    bool tree_pinned = false;
+    bool cache_locked = false;
 
-    if (!tagcache_search(&albums, tag_album))
+    if (!tagcache_search(&tracks, tag_commitid))
         return -1;
+    if (!tagcache_search_set_extra_tags(&tracks, tag_album, tag_albumartist))
+        goto fail;
+
+    pair_capacity = tracks.entry_count;
+    if (pair_capacity > 0)
+    {
+        if ((size_t)pair_capacity > (size_t)-1 / sizeof(*pairs))
+            goto fail;
+
+        pair_handle = core_alloc((size_t)pair_capacity * sizeof(*pairs));
+        if (pair_handle < 0)
+            goto fail;
+
+        core_pin(pair_handle);
+        pairs = core_get_data(pair_handle);
+    }
+
+    while (tagcache_get_next(&tracks, track_buf, sizeof(track_buf)))
+    {
+        struct composite_album_pair *pair;
+
+        if (pair_count >= pair_capacity)
+            goto fail;
+
+        pair = &pairs[pair_count];
+        pair->album_seek = tracks.extra_seek[0];
+        pair->artist_seek = tracks.extra_seek[1];
+        if (pair->album_seek < 0 || pair->artist_seek < 0)
+            continue;
+
+        pair->idx_id = tracks.idx_id;
+        pair_count++;
+    }
+
+    if (pair_count > 1)
+    {
+        int unique_count = 0;
+
+        qsort(pairs, pair_count, sizeof(*pairs), composite_album_pair_by_tags);
+        for (int i = 0; i < pair_count; i++)
+        {
+            if (i > 0
+                && pairs[i].album_seek == pairs[i - 1].album_seek
+                && pairs[i].artist_seek == pairs[i - 1].artist_seek)
+                continue;
+
+            if (unique_count != i)
+                pairs[unique_count] = pairs[i];
+            unique_count++;
+        }
+
+        pair_count = unique_count;
+        qsort(pairs, pair_count, sizeof(*pairs),
+              composite_album_pair_by_album_order);
+    }
 
     current_offset = offset;
     current_entry_count = 0;
@@ -2066,7 +2156,9 @@ static int retrieve_composite_albums(struct tree_context *c, int offset)
     c->dirfull = false;
 
     core_pin(tagtree_handle);
+    tree_pinned = true;
     tree_lock_cache(c);
+    cache_locked = true;
     struct tagentry *dptr = core_get_data(c->cache.entries_handle);
 
     if (offset == 0)
@@ -2104,70 +2196,57 @@ static int retrieve_composite_albums(struct tree_context *c, int offset)
 
     total_count = 3;
 
-    while (tagcache_get_next(&albums, album_buf, sizeof(album_buf)))
+    for (int album_start = 0; album_start < pair_count; )
     {
-        int album_seek = albums.result_seek;
-        if (!tagcache_search(&artists, tag_albumartist))
-        {
-            tagcache_search_finish(&albums);
-            tree_unlock_cache(c);
-            core_unpin(tagtree_handle);
-            return -1;
-        }
+        int album_end = album_start + 1;
 
-        if (!tagcache_search_add_filter(&artists, tag_album, album_seek))
-        {
-            tagcache_search_finish(&artists);
-            tagcache_search_finish(&albums);
-            tree_unlock_cache(c);
-            core_unpin(tagtree_handle);
-            return -1;
-        }
+        while (album_end < pair_count
+               && pairs[album_end].album_seek == pairs[album_start].album_seek)
+            album_end++;
 
-        tagcache_search_set_uniqbuf(&artists, uniqbuf, UNIQBUF_SIZE);
-
-        if (tagcache_get_next(&artists, artist_buf, sizeof(artist_buf)))
+        for (int i = album_start; i < album_end; i++)
         {
-            int first_artist_seek = artists.result_seek;
-            strmemccpy(first_artist_buf, artist_buf, sizeof(first_artist_buf));
-            bool has_multiple_artists =
-                tagcache_get_next(&artists, artist_buf, sizeof(artist_buf));
+            if (!tagcache_retrieve_pair(
+                    &tracks, pairs[i].idx_id, tag_album, album_buf,
+                    sizeof(album_buf), tag_albumartist, artist_buf,
+                    sizeof(artist_buf)))
+                goto fail;
 
             int entry_index = total_count++;
             if (entry_index >= offset && can_store
                 && !store_composite_album_entry(
-                    c, &dptr, album_buf, first_artist_buf,
-                    has_multiple_artists, album_seek, first_artist_seek,
-                    &namebufused))
-            {
+                    c, &dptr, album_buf, artist_buf, album_end - album_start > 1,
+                    pairs[i].album_seek, pairs[i].artist_seek, &namebufused))
                 can_store = false;
-            }
-
-            if (has_multiple_artists)
-            {
-                do
-                {
-                    int artist_seek = artists.result_seek;
-                    entry_index = total_count++;
-                    if (entry_index >= offset && can_store
-                        && !store_composite_album_entry(
-                            c, &dptr, album_buf, artist_buf, true,
-                            album_seek, artist_seek, &namebufused))
-                    {
-                        can_store = false;
-                    }
-                } while (tagcache_get_next(&artists, artist_buf,
-                                           sizeof(artist_buf)));
-            }
         }
 
-        tagcache_search_finish(&artists);
+        album_start = album_end;
     }
 
-    tagcache_search_finish(&albums);
+    tagcache_search_finish(&tracks);
     tree_unlock_cache(c);
+    cache_locked = false;
     core_unpin(tagtree_handle);
+    tree_pinned = false;
+    if (pair_handle >= 0)
+    {
+        core_unpin(pair_handle);
+        core_free(pair_handle);
+    }
     return total_count;
+
+fail:
+    if (cache_locked)
+        tree_unlock_cache(c);
+    if (tree_pinned)
+        core_unpin(tagtree_handle);
+    tagcache_search_finish(&tracks);
+    if (pair_handle >= 0)
+    {
+        core_unpin(pair_handle);
+        core_free(pair_handle);
+    }
+    return -1;
 }
 
 static int retrieve_entries(struct tree_context *c, int offset, bool init)
