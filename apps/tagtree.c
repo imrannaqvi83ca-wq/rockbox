@@ -95,6 +95,7 @@ enum table {
     TABLE_ALLSUBENTRIES,
     TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS,
     TABLE_ALBUM_SHUFFLE,
+    TABLE_ALBUMS,
     TABLE_FAVOURITE_ARTISTS,
     TABLE_FAVOURITE_ALBUMS,
     TABLE_FAVOURITE_TOGGLE,
@@ -222,6 +223,11 @@ static struct search_instruction favourite_artist_search = {
 static struct search_instruction favourite_album_search = {
     .tagorder = { tag_album, tag_title },
     .tagorder_count = 2,
+};
+
+static struct search_instruction composite_album_search = {
+    .tagorder = { tag_album, tag_albumartist, tag_title },
+    .tagorder_count = 3,
 };
 
 /* Statusbar text of the current view. */
@@ -1987,6 +1993,183 @@ static void tcs_get_basename(struct tagcache_search *tcs, bool is_basename)
     }
 }
 
+static bool store_composite_album_entry(struct tree_context *c,
+                                        struct tagentry **dptr,
+                                        const char *album_name,
+                                        const char *artist_name,
+                                        bool show_artist,
+                                        int album_seek,
+                                        int artist_seek,
+                                        int *namebufused)
+{
+    const char *display_artist = artist_name;
+    if (!strcmp(artist_name, UNTAGGED))
+        display_artist = (const char *)str(LANG_TAGNAVI_UNTAGGED);
+
+    size_t album_len = strlen(album_name) + 1;
+    size_t display_len = show_artist
+                       ? strlen(album_name) + 3 + strlen(display_artist) + 1
+                       : album_len;
+    size_t namebuf_needed = display_len + (show_artist ? album_len : 0);
+    if (current_entry_count >= c->cache.max_entries
+        || (size_t)*namebufused + namebuf_needed
+           > (size_t)c->cache.name_buffer_size)
+    {
+        c->dirfull = true;
+        return false;
+    }
+
+    char *name = (char *)core_get_data(c->cache.name_buffer_handle)
+               + *namebufused;
+    if (show_artist)
+        snprintf(name, display_len, "%s - %s", album_name, display_artist);
+    else
+        strmemccpy(name, album_name, display_len);
+    *namebufused += display_len;
+
+    char *raw_album_name = name;
+    if (show_artist)
+    {
+        raw_album_name = (char *)core_get_data(c->cache.name_buffer_handle)
+                       + *namebufused;
+        strmemccpy(raw_album_name, album_name, album_len);
+        *namebufused += album_len;
+    }
+
+    (*dptr)->name = name;
+    (*dptr)->newtable = TABLE_NAVIBROWSE;
+    (*dptr)->extraseek = album_seek;
+    (*dptr)->customaction = artist_seek;
+    (*dptr)->album_name = raw_album_name;
+    (*dptr)++;
+    current_entry_count++;
+    return true;
+}
+
+static int retrieve_composite_albums(struct tree_context *c, int offset)
+{
+    struct tagcache_search albums;
+    struct tagcache_search artists;
+    char album_buf[TAGCACHE_BUFSZ];
+    char artist_buf[TAGCACHE_BUFSZ];
+    char first_artist_buf[TAGCACHE_BUFSZ];
+    int total_count = 0;
+    int namebufused = 0;
+    bool can_store = true;
+
+    if (!tagcache_search(&albums, tag_album))
+        return -1;
+
+    current_offset = offset;
+    current_entry_count = 0;
+    c->special_entry_count = 0;
+    c->dirfull = false;
+
+    core_pin(tagtree_handle);
+    tree_lock_cache(c);
+    struct tagentry *dptr = core_get_data(c->cache.entries_handle);
+
+    if (offset == 0)
+    {
+        dptr->newtable = TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS;
+        dptr->name = ID2P(LANG_TAGNAVI_ALL_TRACKS_SORTED_BY_ALBUM);
+        dptr->extraseek = 0;
+        dptr->customaction = ONPLAY_NO_CUSTOMACTION;
+        dptr++;
+        current_entry_count++;
+        c->special_entry_count++;
+    }
+
+    if (offset <= 1)
+    {
+        dptr->newtable = TABLE_ALLSUBENTRIES;
+        dptr->name = ID2P(LANG_TAGNAVI_ALL_TRACKS);
+        dptr->extraseek = 0;
+        dptr->customaction = ONPLAY_NO_CUSTOMACTION;
+        dptr++;
+        current_entry_count++;
+        c->special_entry_count++;
+    }
+
+    if (offset <= 2)
+    {
+        dptr->newtable = TABLE_NAVIBROWSE;
+        dptr->name = ID2P(LANG_TAGNAVI_RANDOM);
+        dptr->extraseek = -1;
+        dptr->customaction = ONPLAY_NO_CUSTOMACTION;
+        dptr++;
+        current_entry_count++;
+        c->special_entry_count++;
+    }
+
+    total_count = 3;
+
+    while (tagcache_get_next(&albums, album_buf, sizeof(album_buf)))
+    {
+        int album_seek = albums.result_seek;
+        if (!tagcache_search(&artists, tag_albumartist))
+        {
+            tagcache_search_finish(&albums);
+            tree_unlock_cache(c);
+            core_unpin(tagtree_handle);
+            return -1;
+        }
+
+        if (!tagcache_search_add_filter(&artists, tag_album, album_seek))
+        {
+            tagcache_search_finish(&artists);
+            tagcache_search_finish(&albums);
+            tree_unlock_cache(c);
+            core_unpin(tagtree_handle);
+            return -1;
+        }
+
+        tagcache_search_set_uniqbuf(&artists, uniqbuf, UNIQBUF_SIZE);
+
+        if (tagcache_get_next(&artists, artist_buf, sizeof(artist_buf)))
+        {
+            int first_artist_seek = artists.result_seek;
+            strmemccpy(first_artist_buf, artist_buf, sizeof(first_artist_buf));
+            bool has_multiple_artists =
+                tagcache_get_next(&artists, artist_buf, sizeof(artist_buf));
+
+            int entry_index = total_count++;
+            if (entry_index >= offset && can_store
+                && !store_composite_album_entry(
+                    c, &dptr, album_buf, first_artist_buf,
+                    has_multiple_artists, album_seek, first_artist_seek,
+                    &namebufused))
+            {
+                can_store = false;
+            }
+
+            if (has_multiple_artists)
+            {
+                do
+                {
+                    int artist_seek = artists.result_seek;
+                    entry_index = total_count++;
+                    if (entry_index >= offset && can_store
+                        && !store_composite_album_entry(
+                            c, &dptr, album_buf, artist_buf, true,
+                            album_seek, artist_seek, &namebufused))
+                    {
+                        can_store = false;
+                    }
+                } while (tagcache_get_next(&artists, artist_buf,
+                                           sizeof(artist_buf)));
+            }
+        }
+
+        tagcache_search_finish(&artists);
+    }
+
+    tagcache_search_finish(&albums);
+    tree_unlock_cache(c);
+    core_unpin(tagtree_handle);
+    return total_count;
+}
+
 static int retrieve_entries(struct tree_context *c, int offset, bool init)
 {
     logf( "%s", __func__);
@@ -2119,6 +2302,12 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
     /* lock buflib out due to possible yields */
     tree_lock_cache(c);
     struct tagentry *dptr = core_get_data(c->cache.entries_handle);
+    bool album_track_list = level > 0
+                         && (csi->tagorder[level - 1] == tag_album
+                             || (level > 1
+                                 && csi->tagorder[level - 2] == tag_album
+                                 && csi->tagorder[level - 1]
+                                    == tag_albumartist));
 
     if (tag != tag_title && tag != tag_filename && !csi->hide_special)
     {
@@ -2196,7 +2385,7 @@ static int retrieve_entries(struct tree_context *c, int offset, bool init)
             total_count++;
     }
     else if (c->currtable == TABLE_NAVIBROWSE && tag == tag_title && level > 0
-             && csi->tagorder[level - 1] == tag_album && !csi->hide_special
+             && album_track_list && !csi->hide_special
              && strcmp(current_name[level], str(LANG_TAGNAVI_UNTAGGED)))
     {
         if (offset <= 0)
@@ -2491,7 +2680,8 @@ static int load_root(struct tree_context *c)
         switch (menu->items[i]->type)
         {
             case menu_next:
-                dptr->newtable = TABLE_NAVIBROWSE;
+                dptr->newtable = !strcmp(menu->items[i]->_name, "Album")
+                               ? TABLE_ALBUMS : TABLE_NAVIBROWSE;
                 dptr->extraseek = i;
                 dptr->customaction = ONPLAY_NO_CUSTOMACTION;
                 break;
@@ -2586,6 +2776,12 @@ int tagtree_load(struct tree_context* c)
 
             cpu_boost(true);
             count = retrieve_entries(c, 0, true);
+            cpu_boost(false);
+            break;
+
+        case TABLE_ALBUMS:
+            cpu_boost(true);
+            count = retrieve_composite_albums(c, 0);
             cpu_boost(false);
             break;
 
@@ -2799,6 +2995,14 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
                     }
                 }
             }
+            else if (newextra == TABLE_ALBUMS)
+            {
+                csi = &composite_album_search;
+                c->currextra = 0;
+                strmemccpy(current_title[0],
+                           P2STR((unsigned char *)dptr->name),
+                           sizeof(current_title[0]));
+            }
             else if (newextra == TABLE_FAVOURITE_ARTISTS
                      || newextra == TABLE_FAVOURITE_ALBUMS)
             {
@@ -2817,6 +3021,7 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
         case TABLE_ALBUM_SHUFFLE:
+        case TABLE_ALBUMS:
         case TABLE_FAVOURITE_ARTISTS:
         case TABLE_FAVOURITE_ALBUMS:
             if (newextra == TABLE_FAVOURITE_TOGGLE)
@@ -2850,6 +3055,20 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
                     break;
                 if (tagtree_play_folder(c) >= 0)
                     rc = 2;
+                break;
+            }
+
+            if (c->currtable == TABLE_ALBUMS
+                && newextra == TABLE_NAVIBROWSE)
+            {
+                csi->result_seek[0] = seek;
+                csi->result_seek[1] = dptr->customaction;
+                c->currtable = TABLE_NAVIBROWSE;
+                c->currextra = 2;
+                strmemccpy(current_title[2], dptr->name,
+                           sizeof(current_title[2]));
+                strmemccpy(current_name[2], dptr->album_name,
+                           sizeof(current_name[2]));
                 break;
             }
 
@@ -2953,6 +3172,8 @@ int tagtree_get_custom_action(struct tree_context* c)
 {
     if (c->dirlength == 0)
         return 0;
+    if (c->currtable == TABLE_ALBUMS)
+        return ONPLAY_NO_CUSTOMACTION;
     return tagtree_get_entry(c, c->selected_item)->customaction;
 }
 
@@ -3199,7 +3420,8 @@ static bool insert_all_playlist(struct tree_context *c,
 static bool goto_allsubentries(int newtable)
 {
     int i = 0;
-    while (i < 2 && (newtable == TABLE_NAVIBROWSE || newtable == TABLE_ALLSUBENTRIES
+    while (i < 2 && (newtable == TABLE_NAVIBROWSE || newtable == TABLE_ALBUMS
+        || newtable == TABLE_ALLSUBENTRIES
         || newtable == TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS
         || newtable == TABLE_ALBUM_SHUFFLE))
     {
@@ -3452,6 +3674,7 @@ char *tagtree_get_title(struct tree_context* c)
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
         case TABLE_ALBUM_SHUFFLE:
+        case TABLE_ALBUMS:
         case TABLE_FAVOURITE_ARTISTS:
         case TABLE_FAVOURITE_ALBUMS:
             logf("%s (NAVI/ALLSUB) idx: %d %s", __func__,
@@ -3486,6 +3709,10 @@ int tagtree_get_attr(struct tree_context* c)
                 attr = ATTR_DIRECTORY;
             break;
         }
+
+        case TABLE_ALBUMS:
+            attr = ATTR_DIRECTORY;
+            break;
 
         case TABLE_ALLSUBENTRIES:
         case TABLE_ALLSUBENTRIES_SORTED_BY_ALBUMS:
