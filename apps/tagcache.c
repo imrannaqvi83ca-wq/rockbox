@@ -117,7 +117,7 @@
 #define IDX_BUF_DEPTH 64
 
 /* Tag Cache Header version 'TCHxx'. Increment when changing internal structures. */
-#define TAGCACHE_MAGIC  0x54434811
+#define TAGCACHE_MAGIC  0x54434812
 #define ARTIST_LIST_SEPARATOR '\x1f'
 
 /* Dump store/restore header version 'TCSxx'. */
@@ -165,6 +165,7 @@
 #define FLAG_DIRTYNUM    0x0004  /* Numeric data has been modified */
 #define FLAG_TRKNUMGEN   0x0008  /* Track number has been generated  */
 #define FLAG_RESURRECTED 0x0010  /* Statistics data has been resurrected */
+#define FLAG_MULTIARTIST 0x0020  /* Artist list holds more than one artist */
 
 #ifdef __PCTOOL__
 #define yield() do { } while(0)
@@ -1706,7 +1707,7 @@ static bool read_tag_seek(struct tagcache_search *tcs, int tag, int seek,
         case e_SUCCESS:
             return true;
         default:
-            logf("failed to read artist filter");
+            logf("failed to read tag %d at seek %d", tag, seek);
             return false;
     }
 }
@@ -1732,42 +1733,94 @@ static bool artist_list_contains(const char *artists, const char *artist)
     return false;
 }
 
+/* Check a multi-artist track against the artist filters that its primary
+ * artist did not satisfy. Out of line so the common path stays small; only
+ * a disk search uses the buffers. */
+static bool NO_INLINE artist_list_matches_filters(
+    struct tagcache_search *tcs, struct index_entry *idx, int idx_id,
+    char artist_filters[TAGCACHE_MAX_FILTERS][TAGCACHE_BUFSZ])
+{
+    char buf[TAGCACHE_BUFSZ];
+    const char *artists = buf;
+
+    (void)idx_id;
+
+#ifdef HAVE_TC_RAMCACHE
+    if (tcs->ramsearch)
+    {
+        /* The caller holds the ramcache lock and nothing here yields, so
+         * the strings can be compared where they are. */
+        if (idx->tag_seek[tag_artistlist] < 0)
+            return false;
+        artists = ((struct tagfile_entry *)&tcramcache.hdr->tags
+                   [tag_artistlist][idx->tag_seek[tag_artistlist]])->tag_data;
+    }
+    else
+#endif
+    if (!retrieve(tcs, IF_DIRCACHE(idx_id,) idx, tag_artistlist,
+                  buf, sizeof(buf)))
+    {
+        logf("failed to retrieve artist list");
+        return false;
+    }
+
+    for (int i = 0; i < tcs->filter_count; i++)
+    {
+        const char *artist;
+
+        if (tcs->filter_tag[i] != tag_artist
+            || idx->tag_seek[tag_artist] == tcs->filter_seek[i])
+            continue;
+
+#ifdef HAVE_TC_RAMCACHE
+        if (tcs->ramsearch)
+        {
+            artist = ((struct tagfile_entry *)&tcramcache.hdr->tags
+                      [tag_artist][tcs->filter_seek[i]])->tag_data;
+        }
+        else
+#endif
+        {
+            /* Resolved on first use; an empty name means not read yet. */
+            if (!artist_filters[i][0]
+                && !read_tag_seek(tcs, tag_artist, tcs->filter_seek[i],
+                                  artist_filters[i], TAGCACHE_BUFSZ))
+                return false;
+            artist = artist_filters[i];
+        }
+
+        if (!artist_list_contains(artists, artist))
+            return false;
+    }
+
+    return true;
+}
+
 static bool matches_filters(struct tagcache_search *tcs,
                             struct index_entry *idx, int idx_id,
                             char artist_filters[TAGCACHE_MAX_FILTERS]
                                                [TAGCACHE_BUFSZ])
 {
-    char artists[TAGCACHE_BUFSZ];
-    bool artists_read = false;
-
-    (void)idx_id;
+    bool check_artist_list = false;
 
     for (int i = 0; i < tcs->filter_count; i++)
     {
         int tag = tcs->filter_tag[i];
-        if (tag == tag_artist)
-        {
-            if (!artists_read)
-            {
-                if (!retrieve(tcs, IF_DIRCACHE(idx_id,) idx, tag_artistlist,
-                              artists, sizeof(artists)))
-                {
-                    logf("failed to retrieve artist list");
-                    return false;
-                }
-                artists_read = true;
-            }
 
-            if (!artist_list_contains(artists, artist_filters[i]))
-                return false;
-        }
-        else if (idx->tag_seek[tag] != tcs->filter_seek[i])
-        {
+        /* The artist index is unique, so an equal seek means the filter
+         * names this track's primary artist. */
+        if (idx->tag_seek[tag] == tcs->filter_seek[i])
+            continue;
+
+        /* Only a track with several artists can still match by name. */
+        if (tag != tag_artist || !(idx->flag & FLAG_MULTIARTIST))
             return false;
-        }
+
+        check_artist_list = true;
     }
 
-    return true;
+    return !check_artist_list
+        || artist_list_matches_filters(tcs, idx, idx_id, artist_filters);
 }
 
 static bool build_lookup_list(struct tagcache_search *tcs)
@@ -1777,18 +1830,8 @@ static bool build_lookup_list(struct tagcache_search *tcs)
     int i;
 
     tcs->seek_list_count = 0;
-    memset(artist_filters, 0, sizeof(artist_filters));
-
-    for (i = 0; i < tcs->filter_count; i++)
-    {
-        if (tcs->filter_tag[i] == tag_artist &&
-            !read_tag_seek(tcs, tag_artist, tcs->filter_seek[i],
-                           artist_filters[i], sizeof(artist_filters[i])))
-        {
-            logf("failed to resolve artist filter");
-            return false;
-        }
-    }
+    for (i = 0; i < TAGCACHE_MAX_FILTERS; i++)
+        artist_filters[i][0] = '\0';
 
 #ifdef HAVE_TC_RAMCACHE
     if (tcs->ramsearch)
@@ -1918,7 +1961,11 @@ bool tagcache_search(struct tagcache_search *tcs, int tag)
     tcs->ramsearch = tc_stat.ramcache;
     if (tcs->ramsearch)
     {
-        tcs->entry_count = tcramcache.hdr->entry_count[tcs->type];
+        /* Numeric tags have no index of their own; they list the tracks,
+         * as they do when the search runs from disk. */
+        tcs->entry_count = TAGCACHE_IS_NUMERIC(tcs->type)
+                         ? current_tcmh.tch.entry_count
+                         : tcramcache.hdr->entry_count[tcs->type];
     }
     else
 #endif
@@ -2222,19 +2269,15 @@ bool tagcache_retrieve(struct tagcache_search *tcs, int idxid,
     return retrieve(tcs, IF_DIRCACHE(idxid,) &idx, tag, buf, size);
 }
 
-bool tagcache_retrieve_pair(struct tagcache_search *tcs, int idxid,
-                            int tag1, char *buf1, long size1,
-                            int tag2, char *buf2, long size2)
+bool tagcache_retrieve_seek(struct tagcache_search *tcs, int tag, int seek,
+                            char *buf, long size)
 {
-    struct index_entry idx;
-
-    *buf1 = '\0';
-    *buf2 = '\0';
-    if (!get_index(tcs->masterfd, idxid, &idx, true))
+    *buf = '\0';
+    if (!tcs->initialized || seek < 0 || tag < 0 || tag >= TAG_COUNT
+        || tag == tag_filename || TAGCACHE_IS_NUMERIC(tag))
         return false;
 
-    return retrieve(tcs, IF_DIRCACHE(idxid,) &idx, tag1, buf1, size1)
-        && retrieve(tcs, IF_DIRCACHE(idxid,) &idx, tag2, buf2, size2);
+    return read_tag_seek(tcs, tag, seek, buf, size);
 }
 
 void tagcache_search_finish(struct tagcache_search *tcs)
@@ -2658,6 +2701,9 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
         }
         artist_primary_ptr = artist_primary;
         artist_values_ptr = artist_values;
+        /* Lets searches skip the artist list of single-artist tracks. */
+        if (strchr(artist_values, ARTIST_LIST_SEPARATOR))
+            entry.flag |= FLAG_MULTIARTIST;
     }
 
     ADD_TAG(entry, tag_filename, &path);
@@ -4620,6 +4666,8 @@ static bool delete_entry(long idx_id)
     char deleted_artist_list[TAGCACHE_BUFSZ];
     char *deleted_artists[(TAGCACHE_BUFSZ + 1) / 2];
     bool artist_in_use[(TAGCACHE_BUFSZ + 1) / 2] = { false };
+    /* Kept off the stack; entries are only deleted from one thread. */
+    static int32_t deleted_artist_seek[(TAGCACHE_BUFSZ + 1) / 2];
     int deleted_artist_count = 0;
     int in_use[TAG_COUNT];
 
@@ -4684,6 +4732,65 @@ static bool delete_entry(long idx_id)
         deleted_artists[deleted_artist_count++] = deleted_artist_list;
     }
 
+    /* Locate each of this track's artists in the artist index, so that
+     * tracks with a single artist can be checked by seek alone. */
+    deleted_artist_seek[0] = myidx.tag_seek[tag_artist];
+    for (i = 1; i < deleted_artist_count; i++)
+        deleted_artist_seek[i] = -1;
+
+    if (deleted_artist_count > 1)
+    {
+        struct tagcache_header artist_header;
+        struct tagfile_entry artist_entry;
+        int unresolved = deleted_artist_count - 1;
+        int artist_fd = open_tag_fd(&artist_header, tag_artist, false);
+        bool failed = artist_fd < 0
+            || lseek(artist_fd, sizeof(struct tagcache_header), SEEK_SET) < 0;
+
+        for (i = 0; !failed && unresolved > 0
+                    && i < artist_header.entry_count; i++)
+        {
+            off_t entry_pos = lseek(artist_fd, 0, SEEK_CUR);
+
+            if (entry_pos < 0)
+            {
+                failed = true;
+                break;
+            }
+
+            switch (read_tagfile_entry_and_tag(artist_fd, &artist_entry,
+                                               build_idx_buf,
+                                               build_idx_bufsz))
+            {
+                case e_SUCCESS_LEN_ZERO:
+                    break;
+                case e_SUCCESS:
+                    for (int j = 1; j < deleted_artist_count; j++)
+                    {
+                        if (deleted_artist_seek[j] < 0 &&
+                            !strcasecmp(build_idx_buf, deleted_artists[j]))
+                        {
+                            deleted_artist_seek[j] = entry_pos;
+                            unresolved--;
+                            break;
+                        }
+                    }
+                    break;
+                default:
+                    failed = true;
+                    break;
+            }
+        }
+
+        if (artist_fd >= 0)
+            close(artist_fd);
+        if (failed)
+        {
+            logf("delete_entry(): artist index read error");
+            goto cleanup;
+        }
+    }
+
     myidx.flag |= FLAG_DELETED;
     lseek(masterfd, -(off_t)sizeof(struct index_entry), SEEK_CUR);
     if (write_index_entries(masterfd, &myidx, 1) != sizeof(struct index_entry))
@@ -4711,26 +4818,48 @@ static bool delete_entry(long idx_id)
         if (idxp->flag & FLAG_DELETED)
             continue;
 
-        if (lseek(artistlist_fd, idxp->tag_seek[tag_artistlist], SEEK_SET) < 0)
+        /* The primary artist is known from its seek. The artist list is
+         * only read for a track with several artists, and only while some
+         * deleted artist has not been found in use yet. */
+        bool need_artist_list = false;
+        for (int j = 0; j < deleted_artist_count; j++)
         {
-            logf("delete_entry(): artist list seek error");
-            goto cleanup;
+            if (artist_in_use[j])
+                continue;
+
+            if (idxp->tag_seek[tag_artist] == deleted_artist_seek[j])
+                artist_in_use[j] = true;
+            else if (idxp->flag & FLAG_MULTIARTIST)
+                need_artist_list = true;
         }
-        switch (read_tagfile_entry_and_tag(artistlist_fd, &artistlist_entry,
-                                           build_idx_buf, build_idx_bufsz))
+
+        if (need_artist_list)
         {
-            case e_SUCCESS_LEN_ZERO:
-            case e_SUCCESS:
-                for (int j = 0; j < deleted_artist_count; j++)
-                {
-                    if (!artist_in_use[j] &&
-                        artist_list_contains(build_idx_buf, deleted_artists[j]))
-                        artist_in_use[j] = true;
-                }
-                break;
-            default:
-                logf("delete_entry(): artist list read error");
+            if (lseek(artistlist_fd, idxp->tag_seek[tag_artistlist],
+                      SEEK_SET) < 0)
+            {
+                logf("delete_entry(): artist list seek error");
                 goto cleanup;
+            }
+            switch (read_tagfile_entry_and_tag(artistlist_fd,
+                                               &artistlist_entry,
+                                               build_idx_buf,
+                                               build_idx_bufsz))
+            {
+                case e_SUCCESS_LEN_ZERO:
+                case e_SUCCESS:
+                    for (int j = 0; j < deleted_artist_count; j++)
+                    {
+                        if (!artist_in_use[j] &&
+                            artist_list_contains(build_idx_buf,
+                                                 deleted_artists[j]))
+                            artist_in_use[j] = true;
+                    }
+                    break;
+                default:
+                    logf("delete_entry(): artist list read error");
+                    goto cleanup;
+            }
         }
 
         for (tag = 0; tag < TAG_COUNT; tag++)
@@ -4832,77 +4961,24 @@ static bool delete_entry(long idx_id)
     if (deleted_artist_count > 1)
     {
         struct tagcache_header artist_header;
-        struct tagfile_entry artist_entry;
         int artist_fd = open_tag_fd(&artist_header, tag_artist, true);
 
         if (artist_fd < 0)
             goto cleanup;
 
-        if (lseek(artist_fd, sizeof(struct tagcache_header), SEEK_SET) < 0)
+        /* The primary artist was handled with the other tags above. */
+        for (int j = 1; j < deleted_artist_count; j++)
         {
-            logf("delete_entry(): artist index seek error");
-            close(artist_fd);
-            goto cleanup;
-        }
-        for (i = 0; i < artist_header.entry_count; i++)
-        {
-            off_t entry_pos = lseek(artist_fd, 0, SEEK_CUR);
-            off_t next_pos;
-            bool matched = false;
+            if (artist_in_use[j] || deleted_artist_seek[j] < 0)
+                continue;
 
-            if (entry_pos < 0)
+            if (lseek(artist_fd, deleted_artist_seek[j]
+                                 + sizeof(struct tagfile_entry), SEEK_SET) < 0
+                || write(artist_fd, "", 1) != 1)
             {
-                logf("delete_entry(): artist index seek error");
+                logf("delete_entry(): artist index write error");
                 close(artist_fd);
                 goto cleanup;
-            }
-
-            switch (read_tagfile_entry_and_tag(artist_fd, &artist_entry,
-                                               build_idx_buf,
-                                               build_idx_bufsz))
-            {
-                case e_SUCCESS_LEN_ZERO:
-                    break;
-                case e_SUCCESS:
-                    for (int j = 0; j < deleted_artist_count; j++)
-                    {
-                        if (!artist_in_use[j] &&
-                            !strcasecmp(build_idx_buf, deleted_artists[j]))
-                        {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    break;
-                default:
-                    logf("delete_entry(): artist index read error");
-                    close(artist_fd);
-                    goto cleanup;
-            }
-
-            next_pos = lseek(artist_fd, 0, SEEK_CUR);
-            if (next_pos < 0)
-            {
-                logf("delete_entry(): artist index seek error");
-                close(artist_fd);
-                goto cleanup;
-            }
-            if (matched)
-            {
-                if (lseek(artist_fd, entry_pos + sizeof(struct tagfile_entry),
-                          SEEK_SET) < 0 ||
-                    write(artist_fd, "", 1) != 1)
-                {
-                    logf("delete_entry(): artist index write error");
-                    close(artist_fd);
-                    goto cleanup;
-                }
-                if (lseek(artist_fd, next_pos, SEEK_SET) < 0)
-                {
-                    logf("delete_entry(): artist index seek error");
-                    close(artist_fd);
-                    goto cleanup;
-                }
             }
         }
         close(artist_fd);
@@ -4918,6 +4994,7 @@ static bool delete_entry(long idx_id)
     }
 
     close(masterfd);
+    tagcache_data_generation++;
 
     return true;
 

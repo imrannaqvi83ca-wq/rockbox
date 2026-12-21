@@ -72,20 +72,28 @@ static int tagtree_play_folder(struct tree_context* c);
 
 /* reuse of tagtree data after tagtree_play_folder() */
 static uint32_t loaded_entries_crc = 0;
+/* The album browser keeps its album / album artist pairs between visits
+ * and, when the whole list fitted the tree cache, the list names as well. */
 static int composite_album_cache_handle = -1;
 static int composite_album_cache_count;
 static uint32_t composite_album_cache_generation;
 static bool composite_album_cache_valid;
+static int composite_album_names_handle = -1;
+static size_t composite_album_names_size;
 
 static void clear_composite_album_cache(void)
 {
     if (composite_album_cache_handle >= 0)
         core_free(composite_album_cache_handle);
+    if (composite_album_names_handle >= 0)
+        core_free(composite_album_names_handle);
 
     composite_album_cache_handle = -1;
     composite_album_cache_count = 0;
     composite_album_cache_generation = 0;
     composite_album_cache_valid = false;
+    composite_album_names_handle = -1;
+    composite_album_names_size = 0;
 }
 
 
@@ -413,52 +421,172 @@ static bool favourite_recover(const char *path)
     return true;
 }
 
-struct favourite_match_context
+/* Favourite names are kept in memory so that building a list does not
+ * touch the disk. Each store holds the names of one file as consecutive
+ * NUL-terminated strings, in file order. */
+#define FAVOURITE_MAX_FILE_SIZE (64 * 1024)
+
+struct favourite_store
 {
-    const char *name;
-    bool found;
+    int handle;     /* buflib handle of the names, < 0 when there are none */
+    size_t size;    /* bytes used by the names */
+    bool loaded;
 };
 
-static int favourite_match_line(int line, char *buf, void *parameters)
+static struct favourite_store favourite_stores[2] = {
+    { -1, 0, false },
+    { -1, 0, false },
+};
+
+/* Set when the files may have been edited behind our back. */
+static volatile bool favourite_stores_stale;
+
+static struct favourite_store *favourite_store(int tag)
 {
-    (void)line;
-    struct favourite_match_context *ctx = parameters;
-    if (!strcmp(buf, ctx->name))
-        ctx->found = true;
-    return 0;
+    if (tag == tag_artist)
+        return &favourite_stores[0];
+    if (tag == tag_album)
+        return &favourite_stores[1];
+    return NULL;
 }
 
-static bool favourite_contains(int tag, const char *name, bool *found)
+static void favourite_store_clear(struct favourite_store *store)
 {
+    if (store->handle >= 0)
+        core_free(store->handle);
+
+    store->handle = -1;
+    store->size = 0;
+    store->loaded = false;
+}
+
+static void favourite_stores_clear(void)
+{
+    for (unsigned int i = 0; i < ARRAYLEN(favourite_stores); i++)
+        favourite_store_clear(&favourite_stores[i]);
+}
+
+/* The disk may be changed over USB; only note it here, this runs in
+ * another thread. */
+static void favourite_usb_event(unsigned short id, void *data)
+{
+    (void)id;
+    (void)data;
+    favourite_stores_stale = true;
+}
+
+/* Returns the name following prev, or the first one when prev is NULL. */
+static const char *favourite_next(const char *data, size_t size,
+                                  const char *prev)
+{
+    const char *end = data + size;
+    const char *p = prev ? prev + strlen(prev) + 1 : data;
+
+    while (p < end && !*p)
+        p++;
+
+    return p < end ? p : NULL;
+}
+
+static bool favourite_store_load(int tag)
+{
+    struct favourite_store *store = favourite_store(tag);
     const char *path = favourite_file(tag);
-    if (!path || !name || !name[0])
+    if (!store || !path)
         return false;
+
+    if (favourite_stores_stale)
+    {
+        favourite_stores_stale = false;
+        favourite_stores_clear();
+    }
+
+    if (store->loaded)
+        return true;
     if (!favourite_recover(path))
         return false;
 
     int fd = open(path, O_RDONLY);
     if (fd < 0)
     {
-        if (errno == ENOENT)
+        if (errno != ENOENT)
         {
-            *found = false;
-            return true;
+            logf("favorite open failed: %s", path);
+            return false;
         }
-        logf("favorite open failed: %s", path);
-        return false;
+        store->loaded = true;
+        return true;
     }
 
-    char buf[SEARCHSTR_SIZE];
-    struct favourite_match_context ctx = { name, false };
-    int rc = fast_readline(fd, buf, sizeof(buf), &ctx, favourite_match_line);
-    bool close_failed = close(fd) < 0;
-    if (rc < 0 || close_failed)
+    off_t size = ffilesize(fd);
+    int handle = -1;
+    bool ok = size >= 0 && size <= FAVOURITE_MAX_FILE_SIZE;
+    if (ok && size > 0)
     {
+        /* One spare byte terminates a last line without a newline. */
+        handle = core_alloc(size + 1);
+        ok = handle >= 0;
+    }
+
+    if (ok && handle >= 0)
+    {
+        core_pin(handle);
+        char *data = core_get_data(handle);
+        ok = read(fd, data, size) == (ssize_t)size;
+        if (ok)
+        {
+            /* Lines end at either character, as when read line by line. */
+            for (off_t i = 0; i < size; i++)
+            {
+                if (data[i] == '\n' || data[i] == '\r')
+                    data[i] = '\0';
+            }
+            data[size] = '\0';
+        }
+        core_unpin(handle);
+    }
+
+    if (close(fd) < 0)
+        ok = false;
+
+    if (!ok)
+    {
+        if (handle >= 0)
+            core_free(handle);
         logf("favorite read failed: %s", path);
         return false;
     }
 
-    *found = ctx.found;
+    store->handle = handle;
+    store->size = handle >= 0 ? (size_t)size + 1 : 0;
+    store->loaded = true;
+    return true;
+}
+
+static bool favourite_contains(int tag, const char *name, bool *found)
+{
+    struct favourite_store *store = favourite_store(tag);
+    if (!store || !name || !name[0])
+        return false;
+    if (!favourite_store_load(tag))
+        return false;
+
+    *found = false;
+    if (store->handle >= 0)
+    {
+        /* Nothing below yields, so the names cannot move meanwhile. */
+        const char *data = core_get_data(store->handle);
+        const char *p = NULL;
+        while ((p = favourite_next(data, store->size, p)) != NULL)
+        {
+            if (!strcmp(p, name))
+            {
+                *found = true;
+                break;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -493,6 +621,10 @@ static bool favourite_toggle(int tag, const char *name)
     char temp[MAX_PATH], backup[MAX_PATH];
     if (!path || !name || !name[0] || strchr(name, '\n') || strchr(name, '\r'))
         return false;
+
+    /* The file is about to change; read it again on the next lookup. */
+    favourite_store_clear(favourite_store(tag));
+
     if (!favourite_recover(path))
         return false;
 
@@ -561,156 +693,116 @@ static bool favourite_toggle(int tag, const char *name)
     return true;
 }
 
-static int tagtree_find_artist_seek(const char *name, int *seek)
-{
-    struct tagcache_search tcs;
-    if (!name || !name[0])
-        return 0;
-    if (!tagcache_search(&tcs, tag_artist))
-        return -1;
-
-    char result[TAGCACHE_BUFSZ];
-    while (tagcache_get_next(&tcs, result, sizeof(result)))
-    {
-        if (!strcmp(result, name))
-        {
-            *seek = tcs.result_seek;
-            tagcache_search_finish(&tcs);
-            return 1;
-        }
-    }
-
-    tagcache_search_finish(&tcs);
-    return 0;
-}
-
-struct favourite_load_context
-{
-    struct tree_context *tree;
-    int tag;
-    int namebufused;
-    bool full;
-    bool failed;
-};
-
-static int favourite_load_line(int line, char *buf, void *parameters)
-{
-    (void)line;
-    struct favourite_load_context *ctx = parameters;
-    struct tree_context *c = ctx->tree;
-    if (!buf[0])
-        return 0;
-    if (ctx->tag == tag_album
-        && !strcmp(buf, str(LANG_TAGNAVI_UNTAGGED)))
-        return 0;
-
-    char result[TAGCACHE_BUFSZ];
-    bool found = false;
-    int result_seek = 0;
-    if (ctx->tag == tag_artist)
-    {
-        int rc = tagtree_find_artist_seek(buf, &result_seek);
-        if (rc < 0)
-        {
-            ctx->failed = true;
-            return -1;
-        }
-        found = rc > 0;
-    }
-    else
-    {
-        struct tagcache_search tcs;
-        if (!tagcache_search(&tcs, ctx->tag))
-        {
-            ctx->failed = true;
-            return -1;
-        }
-
-        struct tagcache_search_clause clause = {0};
-        clause.tag = ctx->tag;
-        clause.type = clause_is;
-        clause.source = source_constant;
-        clause.str = buf;
-
-        if (!tagcache_search_add_clause(&tcs, &clause))
-        {
-            tagcache_search_finish(&tcs);
-            ctx->failed = true;
-            return -1;
-        }
-
-        if (tagcache_get_next(&tcs, result, sizeof(result)))
-        {
-            result_seek = tcs.result_seek;
-            found = true;
-        }
-        tagcache_search_finish(&tcs);
-    }
-
-    if (found)
-    {
-        size_t len = strlen(buf) + 1;
-        if (current_entry_count >= c->cache.max_entries
-            || ctx->namebufused + len >= (size_t)c->cache.name_buffer_size)
-        {
-            ctx->full = true;
-            c->dirfull = true;
-            return -1;
-        }
-
-        struct tagentry *entries = core_get_data(c->cache.entries_handle);
-        struct tagentry *entry = &entries[current_entry_count];
-        char *name = (char *)core_get_data(c->cache.name_buffer_handle)
-                   + ctx->namebufused;
-        strmemccpy(name, buf, len);
-        entry->name = name;
-        entry->newtable = TABLE_NAVIBROWSE;
-        entry->extraseek = result_seek;
-        entry->customaction = ONPLAY_NO_CUSTOMACTION;
-        entry->album_name = NULL;
-        ctx->namebufused += len;
-        current_entry_count++;
-    }
-
-    return 0;
-}
-
 static int retrieve_favourite_entries(struct tree_context *c, int tag)
 {
-    const char *path = favourite_file(tag);
-    if (!path || !favourite_recover(path))
-    {
-        splash(HZ * 2, ID2P(LANG_FAILED));
-        return 0;
-    }
-
-    int fd = open(path, O_RDONLY);
-    if (fd < 0)
-    {
-        if (errno == ENOENT)
-            return 0;
-        logf("favorite open failed: %s", path);
-        splash(HZ * 2, ID2P(LANG_FAILED));
-        return 0;
-    }
+    struct favourite_store *store = favourite_store(tag);
+    struct tagcache_search tcs;
+    char result[TAGCACHE_BUFSZ];
+    size_t namebufused = 0;
+    int unresolved = 0;
+    bool failed = false;
 
     current_offset = 0;
     current_entry_count = 0;
     c->special_entry_count = 0;
     c->dirfull = false;
 
-    struct favourite_load_context ctx = { c, tag, 0, false, false };
+    if (!store || !favourite_store_load(tag))
+    {
+        splash(HZ * 2, ID2P(LANG_FAILED));
+        return 0;
+    }
+
+    if (store->handle < 0)
+        return 0;
+
     tree_lock_cache(c);
     core_pin(tagtree_handle);
-    char buf[SEARCHSTR_SIZE];
-    int rc = fast_readline(fd, buf, sizeof(buf), &ctx, favourite_load_line);
-    bool close_failed = close(fd) < 0;
+    core_pin(store->handle);
+
+    struct tagentry *entries = core_get_data(c->cache.entries_handle);
+    char *namebuf = core_get_data(c->cache.name_buffer_handle);
+    const char *data = core_get_data(store->handle);
+    const char *p = NULL;
+
+    /* List the favourites in file order. A seek of -1 marks a name that has
+     * not been found in the database yet. */
+    while ((p = favourite_next(data, store->size, p)) != NULL)
+    {
+        if (tag == tag_album && !strcmp(p, str(LANG_TAGNAVI_UNTAGGED)))
+            continue;
+
+        size_t len = strlen(p) + 1;
+        if (current_entry_count >= c->cache.max_entries
+            || namebufused + len >= (size_t)c->cache.name_buffer_size)
+        {
+            c->dirfull = true;
+            break;
+        }
+
+        struct tagentry *entry = &entries[current_entry_count++];
+        memcpy(namebuf + namebufused, p, len);
+        entry->name = namebuf + namebufused;
+        entry->newtable = TABLE_NAVIBROWSE;
+        entry->extraseek = -1;
+        entry->customaction = ONPLAY_NO_CUSTOMACTION;
+        entry->album_name = NULL;
+        namebufused += len;
+        unresolved++;
+    }
+
+    core_unpin(store->handle);
+
+    /* One pass over the tag index resolves every favourite. */
+    if (unresolved > 0)
+    {
+        if (!tagcache_search(&tcs, tag))
+        {
+            failed = true;
+        }
+        else
+        {
+            while (unresolved > 0
+                   && tagcache_get_next(&tcs, result, sizeof(result)))
+            {
+                for (int i = 0; i < current_entry_count; i++)
+                {
+                    if (entries[i].extraseek >= 0)
+                        continue;
+
+                    /* Artists match exactly and albums regardless of case,
+                     * as the separate searches did before. */
+                    if (tag == tag_artist ? strcmp(entries[i].name, result)
+                                          : strcasecmp(entries[i].name, result))
+                        continue;
+
+                    entries[i].extraseek = tcs.result_seek;
+                    unresolved--;
+                }
+            }
+            tagcache_search_finish(&tcs);
+        }
+    }
+
+    /* Favourites that are not in the database are left out of the list. */
+    int kept = 0;
+    for (int i = 0; !failed && i < current_entry_count; i++)
+    {
+        if (entries[i].extraseek < 0)
+            continue;
+
+        if (kept != i)
+            entries[kept] = entries[i];
+        kept++;
+    }
+    current_entry_count = kept;
+
     tree_unlock_cache(c);
     core_unpin(tagtree_handle);
 
-    if ((rc < 0 && !ctx.full) || ctx.failed || close_failed)
+    if (failed)
     {
-        logf("favorite list read failed: %s", path);
+        logf("favorite list search failed");
         splash(HZ * 2, ID2P(LANG_FAILED));
     }
 
@@ -1777,10 +1869,12 @@ static void tagtree_unload(struct tree_context *c)
 {
     /* may be spurious... */
     clear_composite_album_cache();
+    favourite_stores_clear();
     core_pin(tagtree_handle);
 
     remove_event(PLAYBACK_EVENT_TRACK_BUFFER, tagtree_buffer_event);
     remove_event(PLAYBACK_EVENT_TRACK_FINISH, tagtree_track_finish_event);
+    remove_event(SYS_EVENT_USB_INSERTED, favourite_usb_event);
 
     if (c)
     {
@@ -1855,6 +1949,7 @@ static bool initialize_tagtree(void) /* also used when user selects 'Reload' in 
 
     add_event(PLAYBACK_EVENT_TRACK_BUFFER, tagtree_buffer_event);
     add_event(PLAYBACK_EVENT_TRACK_FINISH, tagtree_track_finish_event);
+    add_event(SYS_EVENT_USB_INSERTED, favourite_usb_event);
 
     core_shrink(tagtree_handle, NULL, tagtree_buf_used);
     return true;
@@ -2009,6 +2104,19 @@ static void tcs_get_basename(struct tagcache_search *tcs, bool is_basename)
     }
 }
 
+static void set_composite_album_entry(struct tagentry **dptr, char *name,
+                                      char *raw_album_name, int album_seek,
+                                      int artist_seek)
+{
+    (*dptr)->name = name;
+    (*dptr)->newtable = TABLE_NAVIBROWSE;
+    (*dptr)->extraseek = album_seek;
+    (*dptr)->customaction = artist_seek;
+    (*dptr)->album_name = raw_album_name;
+    (*dptr)++;
+    current_entry_count++;
+}
+
 static bool store_composite_album_entry(struct tree_context *c,
                                         struct tagentry **dptr,
                                         const char *album_name,
@@ -2052,13 +2160,46 @@ static bool store_composite_album_entry(struct tree_context *c,
         *namebufused += album_len;
     }
 
-    (*dptr)->name = name;
-    (*dptr)->newtable = TABLE_NAVIBROWSE;
-    (*dptr)->extraseek = album_seek;
-    (*dptr)->customaction = artist_seek;
-    (*dptr)->album_name = raw_album_name;
-    (*dptr)++;
-    current_entry_count++;
+    set_composite_album_entry(dptr, name, raw_album_name, album_seek,
+                              artist_seek);
+    return true;
+}
+
+/* Like store_composite_album_entry(), for names kept from an earlier visit.
+ * raw_album is NULL when the list name is the album name itself. */
+static bool store_cached_composite_album_entry(struct tree_context *c,
+                                               struct tagentry **dptr,
+                                               const char *display,
+                                               const char *raw_album,
+                                               int album_seek,
+                                               int artist_seek,
+                                               int *namebufused)
+{
+    size_t display_len = strlen(display) + 1;
+    size_t album_len = raw_album ? strlen(raw_album) + 1 : 0;
+    if (current_entry_count >= c->cache.max_entries
+        || (size_t)*namebufused + display_len + album_len
+           > (size_t)c->cache.name_buffer_size)
+    {
+        c->dirfull = true;
+        return false;
+    }
+
+    char *name = (char *)core_get_data(c->cache.name_buffer_handle)
+               + *namebufused;
+    memcpy(name, display, display_len);
+    *namebufused += display_len;
+
+    char *raw_album_name = name;
+    if (raw_album)
+    {
+        raw_album_name = name + display_len;
+        memcpy(raw_album_name, raw_album, album_len);
+        *namebufused += album_len;
+    }
+
+    set_composite_album_entry(dptr, name, raw_album_name, album_seek,
+                              artist_seek);
     return true;
 }
 
@@ -2066,10 +2207,9 @@ struct composite_album_pair
 {
     int album_seek;
     int artist_seek;
-    int idx_id;
 };
 
-static int composite_album_pair_by_tags(const void *left, const void *right)
+static int composite_album_pair_compare(const void *left, const void *right)
 {
     const struct composite_album_pair *a = left;
     const struct composite_album_pair *b = right;
@@ -2078,145 +2218,159 @@ static int composite_album_pair_by_tags(const void *left, const void *right)
         return a->album_seek < b->album_seek ? -1 : 1;
     if (a->artist_seek != b->artist_seek)
         return a->artist_seek < b->artist_seek ? -1 : 1;
-    return a->idx_id < b->idx_id ? -1 : a->idx_id > b->idx_id;
+    return 0;
 }
 
-static int composite_album_pair_by_album_order(const void *left,
-                                               const void *right)
+/* Collects the distinct album / album artist pairs of all tracks, ordered
+ * by album and then album artist, and keeps them for later visits. */
+static bool build_composite_album_pairs(struct tagcache_search *tracks,
+                                        uint32_t data_generation)
 {
-    const struct composite_album_pair *a = left;
-    const struct composite_album_pair *b = right;
-
-    if (a->album_seek != b->album_seek)
-        return a->album_seek < b->album_seek ? -1 : 1;
-    return a->idx_id < b->idx_id ? -1 : a->idx_id > b->idx_id;
-}
-
-static int retrieve_composite_albums(struct tree_context *c, int offset)
-{
-    struct tagcache_search tracks;
     char track_buf[16];
-    char album_buf[TAGCACHE_BUFSZ];
-    char artist_buf[TAGCACHE_BUFSZ];
     struct composite_album_pair *pairs = NULL;
     int pair_handle = -1;
     int pair_capacity;
     int pair_count = 0;
-    int total_count = 0;
-    int namebufused = 0;
-    bool can_store = true;
-    bool using_cached_pairs = false;
-    bool tree_pinned = false;
-    bool cache_locked = false;
-    uint32_t data_generation;
 
-    if (!tagcache_search(&tracks, tag_commitid))
-        return -1;
+    clear_composite_album_cache();
 
-    data_generation = tagcache_get_data_generation();
-    if (composite_album_cache_valid
-        && composite_album_cache_generation == data_generation
-        && (composite_album_cache_count == 0
-            || composite_album_cache_handle >= 0))
+    if (!tagcache_search_set_extra_tags(tracks, tag_album, tag_albumartist))
+        return false;
+
+    pair_capacity = tracks->entry_count;
+    if (pair_capacity > 0)
     {
-        using_cached_pairs = true;
-        pair_count = composite_album_cache_count;
-        pair_handle = composite_album_cache_handle;
-        if (pair_handle >= 0)
-        {
-            core_pin(pair_handle);
-            pairs = core_get_data(pair_handle);
-        }
+        if ((size_t)pair_capacity > (size_t)-1 / sizeof(*pairs))
+            return false;
+
+        pair_handle = core_alloc((size_t)pair_capacity * sizeof(*pairs));
+        if (pair_handle < 0)
+            return false;
+
+        core_pin(pair_handle);
+        pairs = core_get_data(pair_handle);
     }
-    else
+
+    while (tagcache_get_next(tracks, track_buf, sizeof(track_buf)))
     {
-        clear_composite_album_cache();
+        int album_seek = tracks->extra_seek[0];
+        int artist_seek = tracks->extra_seek[1];
 
-        if (!tagcache_search_set_extra_tags(&tracks, tag_album,
-                                            tag_albumartist))
-            goto fail;
+        if (album_seek < 0 || artist_seek < 0)
+            continue;
 
-        pair_capacity = tracks.entry_count;
-        if (pair_capacity > 0)
-        {
-            if ((size_t)pair_capacity > (size_t)-1 / sizeof(*pairs))
-                goto fail;
+        /* Tracks of one album mostly follow each other. */
+        if (pair_count > 0
+            && pairs[pair_count - 1].album_seek == album_seek
+            && pairs[pair_count - 1].artist_seek == artist_seek)
+            continue;
 
-            pair_handle = core_alloc((size_t)pair_capacity * sizeof(*pairs));
-            if (pair_handle < 0)
-                goto fail;
-
-            core_pin(pair_handle);
-            pairs = core_get_data(pair_handle);
-        }
-
-        while (tagcache_get_next(&tracks, track_buf, sizeof(track_buf)))
-        {
-            struct composite_album_pair *pair;
-
-            if (pair_count >= pair_capacity)
-                goto fail;
-
-            pair = &pairs[pair_count];
-            pair->album_seek = tracks.extra_seek[0];
-            pair->artist_seek = tracks.extra_seek[1];
-            if (pair->album_seek < 0 || pair->artist_seek < 0)
-                continue;
-
-            pair->idx_id = tracks.idx_id;
-            pair_count++;
-        }
-
-        if (pair_count > 1)
-        {
-            int unique_count = 0;
-
-            qsort(pairs, pair_count, sizeof(*pairs),
-                  composite_album_pair_by_tags);
-            for (int i = 0; i < pair_count; i++)
-            {
-                if (i > 0
-                    && pairs[i].album_seek == pairs[i - 1].album_seek
-                    && pairs[i].artist_seek == pairs[i - 1].artist_seek)
-                    continue;
-
-                if (unique_count != i)
-                    pairs[unique_count] = pairs[i];
-                unique_count++;
-            }
-
-            pair_count = unique_count;
-            qsort(pairs, pair_count, sizeof(*pairs),
-                  composite_album_pair_by_album_order);
-        }
-
-        if (pair_count == 0)
+        if (pair_count >= pair_capacity)
         {
             if (pair_handle >= 0)
             {
                 core_unpin(pair_handle);
                 core_free(pair_handle);
-                pair_handle = -1;
-                pairs = NULL;
             }
-            composite_album_cache_count = 0;
-            composite_album_cache_generation = data_generation;
-            composite_album_cache_valid = true;
-            using_cached_pairs = true;
+            return false;
         }
-        else if (core_shrink(pair_handle, pairs,
-                             (size_t)pair_count * sizeof(*pairs)))
+
+        pairs[pair_count].album_seek = album_seek;
+        pairs[pair_count].artist_seek = artist_seek;
+        pair_count++;
+    }
+
+    if (pair_count > 1)
+    {
+        int unique_count = 1;
+
+        qsort(pairs, pair_count, sizeof(*pairs), composite_album_pair_compare);
+        for (int i = 1; i < pair_count; i++)
         {
-            composite_album_cache_handle = pair_handle;
-            composite_album_cache_count = pair_count;
-            composite_album_cache_generation = data_generation;
-            composite_album_cache_valid = true;
-            using_cached_pairs = true;
+            if (pairs[i].album_seek == pairs[unique_count - 1].album_seek
+                && pairs[i].artist_seek == pairs[unique_count - 1].artist_seek)
+                continue;
+
+            pairs[unique_count++] = pairs[i];
         }
-        else
+        pair_count = unique_count;
+    }
+
+    if (pair_handle >= 0)
+    {
+        core_unpin(pair_handle);
+        if (pair_count == 0)
         {
+            core_free(pair_handle);
+            pair_handle = -1;
+        }
+        else if (!core_shrink(pair_handle, pairs,
+                              (size_t)pair_count * sizeof(*pairs)))
+        {
+            /* Still usable, only larger than it needs to be. */
             logf("failed to shrink composite album cache");
         }
+    }
+
+    composite_album_cache_handle = pair_handle;
+    composite_album_cache_count = pair_count;
+    composite_album_cache_generation = data_generation;
+    composite_album_cache_valid = true;
+    return true;
+}
+
+static int retrieve_composite_albums(struct tree_context *c, int offset)
+{
+    struct tagcache_search tracks;
+    char album_buf[TAGCACHE_BUFSZ];
+    char artist_buf[TAGCACHE_BUFSZ];
+    struct composite_album_pair *pairs = NULL;
+    const char *names = NULL;
+    const char *names_end = NULL;
+    int pair_count;
+    int namebufused = 0;
+    int result = -1;
+    bool search_open = false;
+    bool can_store = true;
+    bool names_invalid = false;
+    uint32_t data_generation = tagcache_get_data_generation();
+    bool pairs_cached = composite_album_cache_valid
+                     && composite_album_cache_generation == data_generation;
+    bool names_cached = pairs_cached
+                     && (composite_album_cache_count == 0
+                         || composite_album_names_handle >= 0);
+
+    if (names_cached)
+    {
+        /* Nothing has to be read from the database. */
+        if (!tagcache_is_usable())
+            return -1;
+    }
+    else
+    {
+        if (!tagcache_search(&tracks, tag_commitid))
+            return -1;
+        search_open = true;
+
+        if (!pairs_cached
+            && !build_composite_album_pairs(&tracks, data_generation))
+        {
+            tagcache_search_finish(&tracks);
+            return -1;
+        }
+    }
+
+    pair_count = composite_album_cache_count;
+    if (composite_album_cache_handle >= 0)
+    {
+        core_pin(composite_album_cache_handle);
+        pairs = core_get_data(composite_album_cache_handle);
+    }
+    if (names_cached && composite_album_names_handle >= 0)
+    {
+        core_pin(composite_album_names_handle);
+        names = core_get_data(composite_album_names_handle);
+        names_end = names + composite_album_names_size;
     }
 
     current_offset = offset;
@@ -2225,9 +2379,7 @@ static int retrieve_composite_albums(struct tree_context *c, int offset)
     c->dirfull = false;
 
     core_pin(tagtree_handle);
-    tree_pinned = true;
     tree_lock_cache(c);
-    cache_locked = true;
     struct tagentry *dptr = core_get_data(c->cache.entries_handle);
 
     if (offset == 0)
@@ -2263,9 +2415,7 @@ static int retrieve_composite_albums(struct tree_context *c, int offset)
         c->special_entry_count++;
     }
 
-    total_count = 3;
-
-    for (int album_start = 0; album_start < pair_count; )
+    for (int album_start = 0; album_start < pair_count && can_store; )
     {
         int album_end = album_start + 1;
 
@@ -2273,18 +2423,57 @@ static int retrieve_composite_albums(struct tree_context *c, int offset)
                && pairs[album_end].album_seek == pairs[album_start].album_seek)
             album_end++;
 
-        for (int i = album_start; i < album_end; i++)
-        {
-            if (!tagcache_retrieve_pair(
-                    &tracks, pairs[i].idx_id, tag_album, album_buf,
-                    sizeof(album_buf), tag_albumartist, artist_buf,
-                    sizeof(artist_buf)))
-                goto fail;
+        /* The album artist is only shown, and so only needed, to tell
+         * apart albums that share a title. */
+        bool show_artist = album_end - album_start > 1;
 
-            int entry_index = total_count++;
-            if (entry_index >= offset && can_store
-                && !store_composite_album_entry(
-                    c, &dptr, album_buf, artist_buf, album_end - album_start > 1,
+        for (int i = album_start; i < album_end && can_store; i++)
+        {
+            bool wanted = i + 3 >= offset;
+
+            if (names)
+            {
+                const char *display = names;
+                const char *raw_album = NULL;
+
+                /* The kept names must cover every pair. */
+                names_invalid = names >= names_end;
+                if (names_invalid)
+                    goto done;
+                names += strlen(names) + 1;
+                if (show_artist)
+                {
+                    names_invalid = names >= names_end;
+                    if (names_invalid)
+                        goto done;
+                    raw_album = names;
+                    names += strlen(names) + 1;
+                }
+
+                if (wanted
+                    && !store_cached_composite_album_entry(
+                        c, &dptr, display, raw_album, pairs[i].album_seek,
+                        pairs[i].artist_seek, &namebufused))
+                    can_store = false;
+                continue;
+            }
+
+            if (!wanted)
+                continue;
+
+            artist_buf[0] = '\0';
+            if (!tagcache_retrieve_seek(&tracks, tag_album,
+                                        pairs[i].album_seek, album_buf,
+                                        sizeof(album_buf))
+                || (show_artist
+                    && !tagcache_retrieve_seek(&tracks, tag_albumartist,
+                                               pairs[i].artist_seek,
+                                               artist_buf,
+                                               sizeof(artist_buf))))
+                goto done;
+
+            if (!store_composite_album_entry(
+                    c, &dptr, album_buf, artist_buf, show_artist,
                     pairs[i].album_seek, pairs[i].artist_seek, &namebufused))
                 can_store = false;
         }
@@ -2292,32 +2481,34 @@ static int retrieve_composite_albums(struct tree_context *c, int offset)
         album_start = album_end;
     }
 
-    tagcache_search_finish(&tracks);
-    tree_unlock_cache(c);
-    cache_locked = false;
-    core_unpin(tagtree_handle);
-    tree_pinned = false;
-    if (pair_handle >= 0)
+    /* Keep the names when the whole list was just read and fitted, so the
+     * next visit needs no database access at all. */
+    if (search_open && offset == 0 && can_store && namebufused > 0)
     {
-        core_unpin(pair_handle);
-        if (!using_cached_pairs)
-            core_free(pair_handle);
+        int handle = core_alloc(namebufused);
+        if (handle >= 0)
+        {
+            memcpy(core_get_data(handle),
+                   core_get_data(c->cache.name_buffer_handle), namebufused);
+            composite_album_names_handle = handle;
+            composite_album_names_size = namebufused;
+        }
     }
-    return total_count;
 
-fail:
-    if (cache_locked)
-        tree_unlock_cache(c);
-    if (tree_pinned)
-        core_unpin(tagtree_handle);
-    tagcache_search_finish(&tracks);
-    if (pair_handle >= 0)
-    {
-        core_unpin(pair_handle);
-        if (!using_cached_pairs)
-            core_free(pair_handle);
-    }
-    return -1;
+    result = pair_count + 3;
+
+done:
+    tree_unlock_cache(c);
+    core_unpin(tagtree_handle);
+    if (search_open)
+        tagcache_search_finish(&tracks);
+    if (names_cached && composite_album_names_handle >= 0)
+        core_unpin(composite_album_names_handle);
+    if (composite_album_cache_handle >= 0)
+        core_unpin(composite_album_cache_handle);
+    if (names_invalid)
+        clear_composite_album_cache();
+    return result;
 }
 
 static int retrieve_entries(struct tree_context *c, int offset, bool init)
@@ -3222,18 +3413,15 @@ int tagtree_enter(struct tree_context* c, bool is_visible)
                 break;
             }
 
+            /* An artist whose last track was removed keeps a blank row until
+             * the next commit; there is nothing behind it to open. */
             if (newextra == TABLE_NAVIBROWSE && seek >= 0
-                && csi->tagorder[c->currextra] == tag_artist)
+                && csi->tagorder[c->currextra] == tag_artist
+                && !*P2STR((unsigned char *)dptr->name))
             {
-                int artist_seek_rc = tagtree_find_artist_seek(
-                    P2STR((unsigned char *)dptr->name), &seek);
-                if (artist_seek_rc != 1)
-                {
-                    splash(HZ * 2, ID2P((artist_seek_rc < 0
-                                        ? LANG_TAGCACHE_BUSY : LANG_FAILED)));
-                    c->dirlevel--;
-                    break;
-                }
+                splash(HZ * 2, ID2P(LANG_FAILED));
+                c->dirlevel--;
+                break;
             }
 
             c->currtable = newextra;
@@ -3378,9 +3566,12 @@ static bool insert_all_playlist(struct tree_context *c,
 
     cpu_boost(true);
 
-    for (int i = 0; i < entry_count; i++)
+    /* Entries that are not tracks only ever lead the list, so the tracks
+     * can be counted without walking, and possibly reloading, all of it. */
+    int special_count = 0;
+    while (special_count < entry_count)
     {
-        struct tagentry *entry = tagtree_get_entry(c, i);
+        struct tagentry *entry = tagtree_get_entry(c, special_count);
         if (!entry)
         {
             cpu_boost(false);
@@ -3388,12 +3579,13 @@ static bool insert_all_playlist(struct tree_context *c,
         }
 
         if (entry->newtable == TABLE_PLAYTRACK)
-        {
-            if (i < c->selected_item)
-                selected_track_index++;
-            n++;
-        }
+            break;
+        special_count++;
     }
+
+    n = entry_count - special_count;
+    if (c->selected_item > special_count)
+        selected_track_index = c->selected_item - special_count;
 
     if (track_count)
         *track_count = n;
@@ -3773,9 +3965,12 @@ static struct tagentry* tagtree_get_entry(struct tree_context *c, int id)
     /* Load the next chunk if necessary. */
     if (realid >= current_entry_count || realid < 0)
     {
+        int offset = MAX(0, id - (current_entry_count / 2));
+
         cpu_boost(true);
-        if (retrieve_entries(c, MAX(0, id - (current_entry_count / 2)),
-                             false) < 0)
+        if ((c->currtable == TABLE_ALBUMS
+             ? retrieve_composite_albums(c, offset)
+             : retrieve_entries(c, offset, false)) < 0)
         {
             logf("retrieve failed");
             cpu_boost(false);

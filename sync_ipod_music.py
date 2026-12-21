@@ -193,11 +193,18 @@ def tag_artwork_fingerprints(path):
     return metadata_digest.hexdigest(), artwork_digest.hexdigest()
 
 
-def source_fingerprint(path):
+def source_stat_key(path):
     stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def source_fingerprint(path, stat_key=None):
+    if stat_key is None:
+        stat_key = source_stat_key(path)
+    size, mtime_ns, ctime_ns = stat_key
     metadata_digest, artwork_digest = tag_artwork_fingerprints(path)
     fingerprint_data = (
-        f"{stat.st_size}\0{stat.st_mtime_ns}\0{stat.st_ctime_ns}\0"
+        f"{size}\0{mtime_ns}\0{ctime_ns}\0"
         f"{metadata_digest}\0{artwork_digest}"
     )
     return hashlib.sha256(fingerprint_data.encode("ascii")).hexdigest()
@@ -240,9 +247,17 @@ def source_files(source):
     return sorted(paths, key=lambda path: path.relative_to(source).as_posix())
 
 
+def _valid_stat_key(value):
+    return (
+        isinstance(value, list)
+        and len(value) == 3
+        and all(type(item) is int for item in value)
+    )
+
+
 def load_manifest(manifest_path, source):
     if not manifest_path.exists():
-        return None, {}
+        return None, {}, {}
     try:
         with manifest_path.open(encoding="utf-8") as file:
             data = json.load(file)
@@ -260,7 +275,7 @@ def load_manifest(manifest_path, source):
         raise SyncError(f"Unsupported or invalid sync manifest: {manifest_path}")
 
     if data["source"] != str(source):
-        return None, {}
+        return None, {}, {}
 
     files = data["files"]
     for relative_path, digest in files.items():
@@ -271,7 +286,18 @@ def load_manifest(manifest_path, source):
             or any(character not in "0123456789abcdef" for character in digest)
         ):
             raise SyncError(f"Invalid file entry in sync manifest: {manifest_path}")
-    return data["version"], files
+
+    # Optional: the source size and timestamps each fingerprint was made from.
+    # An entry that cannot be used only costs reading that file's tags again.
+    stats = data.get("stats")
+    if data["version"] != MANIFEST_VERSION or not isinstance(stats, dict):
+        stats = {}
+    stats = {
+        relative_path: stat_key
+        for relative_path, stat_key in stats.items()
+        if relative_path in files and _valid_stat_key(stat_key)
+    }
+    return data["version"], files, stats
 
 
 def load_journal(journal_path, source):
@@ -335,7 +361,13 @@ def append_journal_record(journal_path, source, relative_path, fingerprint):
         os.fsync(file.fileno())
 
 
-def _atomic_copy(source_path, destination_path, expected_fingerprint, progress=None):
+def _atomic_copy(
+    source_path,
+    destination_path,
+    expected_fingerprint,
+    progress=None,
+    expected_stat=None,
+):
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{destination_path.name}.sync-",
         dir=destination_path.parent,
@@ -353,7 +385,11 @@ def _atomic_copy(source_path, destination_path, expected_fingerprint, progress=N
             destination_file.flush()
             os.fsync(destination_file.fileno())
 
-        if source_fingerprint(source_path) != expected_fingerprint:
+        if expected_stat is not None:
+            source_changed = source_stat_key(source_path) != expected_stat
+        else:
+            source_changed = source_fingerprint(source_path) != expected_fingerprint
+        if source_changed:
             raise SyncError(f"Source changed while it was being copied: {source_path}")
         os.replace(temporary_name, destination_path)
         if progress:
@@ -367,7 +403,7 @@ def _atomic_copy(source_path, destination_path, expected_fingerprint, progress=N
             pass
 
 
-def _write_manifest(manifest_path, source, files):
+def _write_manifest(manifest_path, source, files, stats=None):
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{manifest_path.name}.",
         dir=manifest_path.parent,
@@ -376,12 +412,15 @@ def _write_manifest(manifest_path, source, files):
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as file:
             descriptor = -1
+            data = {
+                "version": MANIFEST_VERSION,
+                "source": str(source),
+                "files": files,
+            }
+            if stats is not None:
+                data["stats"] = stats
             json.dump(
-                {
-                    "version": MANIFEST_VERSION,
-                    "source": str(source),
-                    "files": files,
-                },
+                data,
                 file,
                 ensure_ascii=True,
                 sort_keys=True,
@@ -448,6 +487,7 @@ def create_source_manifest(source, destination, manifest_path):
         )
     paths = source_files(source)
     source_fingerprints = {}
+    source_stats = {}
     source_progress = (
         ProgressReporter("Fingerprinting source", 0, len(paths))
         if paths
@@ -456,14 +496,18 @@ def create_source_manifest(source, destination, manifest_path):
     try:
         for source_path in paths:
             relative_path = source_path.relative_to(source).as_posix()
-            source_fingerprints[relative_path] = source_fingerprint(source_path)
+            stat_key = source_stat_key(source_path)
+            source_fingerprints[relative_path] = source_fingerprint(
+                source_path, stat_key
+            )
+            source_stats[relative_path] = stat_key
             source_progress.update(file_complete=True)
     finally:
         if source_progress:
             source_progress.finish()
 
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_manifest(manifest_path, source, source_fingerprints)
+    _write_manifest(manifest_path, source, source_fingerprints, source_stats)
     return len(paths)
 
 
@@ -519,17 +563,20 @@ def prune_destination(destination, current_files, dry_run=False):
     return len(stale_entries)
 
 
-def sync_tree(source, destination, manifest_path, dry_run=False):
+def sync_tree(source, destination, manifest_path, dry_run=False, rescan_tags=False):
     source, destination, manifest_path = _resolve_sync_paths(
         source, destination, manifest_path
     )
 
-    previous_version, previous_files = load_manifest(manifest_path, source)
+    previous_version, previous_files, previous_stats = load_manifest(
+        manifest_path, source
+    )
     journal_path = manifest_path.with_name(JOURNAL_NAME)
     journal_files = load_journal(journal_path, source)
     current_files = {}
+    current_stats = {}
+    source_sizes = {}
     paths = source_files(source)
-    source_sizes = {path: path.stat().st_size for path in paths}
     hash_progress = (
         ProgressReporter("Fingerprinting source", 0, len(paths))
         if paths
@@ -538,7 +585,16 @@ def sync_tree(source, destination, manifest_path, dry_run=False):
     try:
         for source_path in paths:
             relative_path = source_path.relative_to(source).as_posix()
-            current_files[relative_path] = source_fingerprint(source_path)
+            stat_key = source_stat_key(source_path)
+            # A file whose size and timestamps are those recorded with its
+            # fingerprint has not changed, so its tags are not read again.
+            if not rescan_tags and previous_stats.get(relative_path) == stat_key:
+                fingerprint = previous_files[relative_path]
+            else:
+                fingerprint = source_fingerprint(source_path, stat_key)
+            current_files[relative_path] = fingerprint
+            current_stats[relative_path] = stat_key
+            source_sizes[source_path] = stat_key[0]
             hash_progress.update(file_complete=True)
     finally:
         if hash_progress:
@@ -615,8 +671,16 @@ def sync_tree(source, destination, manifest_path, dry_run=False):
         try:
             for source_path, destination_path, digest in copy_plan:
                 destination_path.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_copy(source_path, destination_path, digest, copy_progress)
                 relative_path = source_path.relative_to(source).as_posix()
+                _atomic_copy(
+                    source_path,
+                    destination_path,
+                    digest,
+                    copy_progress,
+                    expected_stat=(
+                        None if rescan_tags else current_stats[relative_path]
+                    ),
+                )
                 append_journal_record(
                     journal_path, source, relative_path, digest
                 )
@@ -624,7 +688,7 @@ def sync_tree(source, destination, manifest_path, dry_run=False):
             if copy_progress:
                 copy_progress.finish()
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_manifest(manifest_path, source, current_files)
+        _write_manifest(manifest_path, source, current_files, current_stats)
         try:
             journal_path.unlink()
         except FileNotFoundError:
@@ -636,7 +700,9 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "Copy new and changed music files to the iPod. Source file size, "
-            "timestamps, tags, and embedded artwork are fingerprinted. The "
+            "timestamps, tags, and embedded artwork are fingerprinted. A file "
+            "whose size and timestamps are unchanged since the last sync keeps "
+            "its fingerprint without its tags being read again. The "
             "destination is mirrored: files absent from the source are removed. "
             "Use --create-manifest-only to write source fingerprints without syncing."
         )
@@ -667,6 +733,15 @@ def main():
             "or deleting iPod music; assumes the iPod already matches"
         ),
     )
+    parser.add_argument(
+        "--rescan-tags",
+        action="store_true",
+        help=(
+            "read the tags of every source file again, even when its size and "
+            "timestamps are unchanged; use this if the source filesystem does "
+            "not keep a reliable change time"
+        ),
+    )
     args = parser.parse_args()
 
     if not args.mount_point.is_dir() or not os.path.ismount(args.mount_point):
@@ -686,7 +761,11 @@ def main():
             return
 
         copied, unchanged, removed = sync_tree(
-            args.source, destination, manifest, dry_run=args.dry_run
+            args.source,
+            destination,
+            manifest,
+            dry_run=args.dry_run,
+            rescan_tags=args.rescan_tags,
         )
     except KeyboardInterrupt:
         if args.dry_run:

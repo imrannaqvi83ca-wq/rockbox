@@ -184,9 +184,10 @@ bool tagcache_search_add_clause(struct tagcache_search *tcs,
 bool tagcache_get_next(struct tagcache_search *tcs, char *buf, long size);
 bool tagcache_retrieve(struct tagcache_search *tcs, int idxid, 
                        int tag, char *buf, long size);
-bool tagcache_retrieve_pair(struct tagcache_search *tcs, int idxid,
-                            int tag1, char *buf1, long size1,
-                            int tag2, char *buf2, long size2);
+/* Reads a tag string straight from its index position, as returned in
+ * result_seek or extra_seek, without going through the master index. */
+bool tagcache_retrieve_seek(struct tagcache_search *tcs, int tag, int seek,
+                            char *buf, long size);
 void tagcache_search_finish(struct tagcache_search *tcs);
 long tagcache_get_numeric(const struct tagcache_search *tcs, int tag);
 long tagcache_increase_serial(void);

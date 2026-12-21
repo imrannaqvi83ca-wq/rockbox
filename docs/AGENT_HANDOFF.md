@@ -11,22 +11,27 @@ Read [AGENTS.md](../AGENTS.md) first for the short summary and rules.
 | --- | --- |
 | Repository path | `/home/imran/work/rockbox` |
 | Current branch | `multi-artist-support` |
-| Upstream tracking | `origin/multi-artist-support` (up to date at `a460811794`) |
+| Upstream tracking | `origin/multi-artist-support` (up to date at `b7d5fd7f3f`) |
 | Base upstream commit | `d9a4405886` (`h264_player: discard button events queued while the movie loads`) |
-| Uncommitted files | `apps/tagcache.c`, `apps/tagcache.h`, `apps/tagtree.c`, `AGENTS.md`, `docs/AGENT_HANDOFF.md` |
+| Uncommitted files | `apps/tagcache.c`, `apps/tagcache.h`, `apps/tagtree.c`, `sync_ipod_music.py`, `tests/test_sync_ipod_music.py`, `AGENTS.md`, `docs/AGENT_HANDOFF.md` |
 | Untracked files | None |
 | iPod mount | Not mounted at snapshot time |
 
+The uncommitted edits were made on a Mac checkout at
+`/Users/imrannaqvi/rockbox` (music library at `/Users/imrannaqvi/music-sync`),
+not on the Linux machine named above.
+
 ### Uncommitted Code Changes
 
-| File | Insertions | Deletions | Purpose |
-| --- | ---: | ---: | --- |
-| `apps/tagcache.c` | 8 | 0 | Adds generation tracking for tagcache scan/commit invalidation |
-| `apps/tagcache.h` | 1 | 0 | Exposes the tagcache generation getter |
-| `apps/tagtree.c` | 153 | 41 | Reuses the deduplicated album-pair list across menu visits |
+| File | Purpose |
+| --- | --- |
+| `apps/tagcache.c` | `FLAG_MULTIARTIST`, magic bump, seek-first artist filter, `tagcache_retrieve_seek()`, cheaper `delete_entry()`, RAM-search entry count |
+| `apps/tagcache.h` | `tagcache_retrieve_seek()` replaces `tagcache_retrieve_pair()` |
+| `apps/tagtree.c` | Album-menu name cache and paging, in-memory favourites, one-pass favourites lists, lighter playlist insert |
+| `sync_ipod_music.py` | Reuses fingerprints of unchanged files; `--rescan-tags` |
+| `tests/test_sync_ipod_music.py` | Tests for the fingerprint reuse |
 
-`AGENTS.md` and this handoff are also updated to preserve the current project
-state for future agents.
+Section 3.4 describes these changes and how they were verified.
 
 ### Ignored Build Directories & Tools
 
@@ -89,8 +94,9 @@ state for future agents.
   tests/installer support.
 - `a460811794` — `improvements in database navigation`: scans album/artist
   pairs using tag seeks returned during the existing tagcache iteration,
-  avoiding per-track master-index rereads. This was an installed performance
-  improvement before the current RAM-cache change.
+  avoiding per-track master-index rereads.
+- `b7d5fd7f3f` — `artist/album cache`: keeps the deduplicated album-pair list
+  in RAM across menu visits, invalidated by a tagcache generation counter.
 
 ---
 
@@ -98,7 +104,8 @@ state for future agents.
 
 ### 3.1 Multi-Artist Tagcache (`apps/tagcache.c`, `apps/tagcache.h`)
 
-- **Format magic**: `TAGCACHE_MAGIC` bumped `0x54434810` -> `0x54434811`.
+- **Format magic**: `TAGCACHE_MAGIC` bumped `0x54434810` -> `0x54434811` for
+  the artist list, and to `0x54434812` (uncommitted) for `FLAG_MULTIARTIST`.
   Always rebuild the database after tagcache format changes.
 - **Extra tag**: `tag_artistlist` (tag index `23`, persisted as
   `database_23.tcd`). Individual artist names are separated by
@@ -159,13 +166,12 @@ state for future agents.
 - **Name tracking & seek lookup**:
   - `static char current_name[MAX_TAGS + 1][SEARCHSTR_SIZE]` tracks the exact
     selected artist/album name per depth level (cleared in `initialize_tagtree()`).
-  - `tagtree_find_artist_seek(name, &seek)` resolves an artist name back to its
-    current `result_seek` when entering from `TABLE_FAVOURITE_ARTISTS` or loading
-    favourite artists.
   - `retrieve_favourite_entries()` pins `tagtree_handle` and locks the tree
-    cache while reading the text file and checking each entry against the live
+    cache while listing the favourites and resolving them against the live
     database; entries absent from the database (and `[Untagged]` albums) are
     omitted from the displayed list without deleting them from the file.
+    (`tagtree_find_artist_seek()` and `favourite_load_line()` no longer exist;
+    see section 3.4.)
 - **Null guard in `tagtree_get_attr()`**: checks `entry == NULL` before
   dereferencing `tagtree_get_entry()` and marks both `TABLE_ALBUM_SHUFFLE` and
   `TABLE_FAVOURITE_TOGGLE` as `ATTR_DIRECTORY`.
@@ -178,18 +184,100 @@ state for future agents.
 - The committed `a460811794` change collects required tag seeks during the
   existing sequential track scan and retrieves labels only for the unique
   pairs. This avoids rereading the master index for each track.
-- Current uncommitted code in `apps/tagtree.c` caches the deduplicated pair
-  list in RAM for subsequent menu visits. A tagcache generation counter in
-  `apps/tagcache.c/.h` invalidates that cache on scans/commits; tagtree unload
-  frees it. The initial open still builds the list, and labels are still read
-  when the cached list is used.
+- `b7d5fd7f3f` caches the deduplicated pair list in RAM for subsequent menu
+  visits. A tagcache generation counter in `apps/tagcache.c/.h` invalidates
+  that cache on scans/commits; tagtree unload frees it.
 - Last simulator measurement from `/home/imran/music-sync`: 11,918 active
   tracks, 1,534 distinct albums, and 1,657 album/album-artist pairs. This was
   a simulator cache measurement, not a live iPod read.
 
+### 3.4 Uncommitted Performance Changes (`2026-12-20`)
+
+**Tagcache (`apps/tagcache.c`)**
+
+- `FLAG_MULTIARTIST` (`0x0020`) is set in `add_tagcache()` when the artist
+  list holds more than one name, and reaches the master index with the other
+  entry flags.
+- `matches_filters()` compares `tag_seek[tag_artist]` with the filter seek
+  first. The artist index is unique, so an equal seek is a primary-artist
+  match and a single-artist track cannot match any other way. Only tracks
+  with `FLAG_MULTIARTIST` go on to `artist_list_matches_filters()`, which
+  compares in place when the database is in RAM, reads the list from disk
+  otherwise, and resolves the filter names only when first needed.
+- `tagcache_retrieve_seek(tcs, tag, seek, buf, size)` reads a tag string by
+  its seek. It replaces `tagcache_retrieve_pair()`.
+- `delete_entry()` resolves the seeks of the deleted track's secondary
+  artists with one pass over the artist index, then checks live tracks by
+  primary seek and reads a list only for `FLAG_MULTIARTIST` tracks. Each
+  successful deletion bumps the data generation.
+- `tagcache_search()` reports the track count for a numeric tag when the
+  database is in RAM, as it already did from disk. Without this the Album
+  menu failed with "database busy" whenever `tagcache_ram` was on.
+
+**Database browser (`apps/tagtree.c`)**
+
+- Album menu: `struct composite_album_pair` is `{album_seek, artist_seek}`,
+  sorted and deduplicated once. `retrieve_composite_albums()` reads labels by
+  seek for the visible window only, reads the album artist only for titles
+  shared by several pairs, and keeps the rendered names
+  (`composite_album_names_handle`) when the whole list fits, so a repeat
+  visit touches no database file. Albums that share a title are ordered by
+  album-artist seek.
+- `tagtree_get_entry()` reloads Album-menu pages through
+  `retrieve_composite_albums()`. Before this, a list longer than
+  `max files in dir` showed wrong rows past the first page.
+- Favourites are kept in memory per file (`favourite_stores`), loaded on
+  first use and dropped after a toggle, on tagtree unload, and after a
+  `SYS_EVENT_USB_INSERTED` event. `favourite_contains()` no longer does file
+  I/O while a list is being built.
+- `retrieve_favourite_entries()` lists the favourites in file order and
+  resolves them all in one pass over the tag index (artists by exact name,
+  albums regardless of case).
+- `tagtree_enter()` uses the seek the artist row already carries. The
+  `[Untagged]` artist row therefore opens; the earlier name lookup could not
+  find it and showed "Failed". Blank artist rows are still refused.
+- `insert_all_playlist()` counts tracks from the leading non-track rows
+  instead of walking the whole list first.
+
+**Sync script (`sync_ipod_music.py`)**
+
+- The manifest gains an optional `stats` map (size, mtime, ctime per file).
+  A file whose triple is unchanged keeps its recorded fingerprint without its
+  tags being parsed. `--rescan-tags` parses every file again; use it on a
+  filesystem that does not keep a reliable change time.
+
+**Verification (Mac, simulator and host database tool, real library of
+11,919 tracks, 3,082 of them multi-artist)**
+
+- New database equals the old one apart from the magic and the new flag.
+- 9,985 searches (artist -> tracks, artist -> albums, artist + album ->
+  tracks) give the same results in the committed code, the new code, and an
+  independent Python reading of the database files.
+- Browser lists compared between the committed and the new code, from disk
+  and from RAM: Album menu (1,657 pairs / 1,534 albums, checked against the
+  database), 268 album track lists, every artist's album list, first album
+  and `[All tracks]` list, favourites lists and toggles, playlist export
+  including the full 11,919-track list. The only differences are the three
+  intended ones above (same-title ordering, `[Untagged]` artist, Album menu
+  from RAM).
+- Album menu with `max files in dir: 1000` equals the unpaged list.
+- Removing 40 of 137 files and updating the database in the simulator
+  refreshes the cached Album menu, from disk and from RAM.
+- 15 Python tests pass.
+- **Not verified**: anything on the iPod itself, including all timings.
+
 ---
 
 ## 4. Build & Device State
+
+- The uncommitted changes in section 3.4 are **not** in any iPod build. Build
+  `build-ipod6g` on the Linux machine, install, then rebuild the database
+  (the magic changed).
+- macOS host builds need two local workarounds, neither in the repo:
+  `tools/configure` looks for `gcc-16` (symlinks to Homebrew `gcc-15` in
+  `build-shims/bin`, put first in `PATH`), and the database tool only links
+  after `#define HAVE_SDL_THREADS` is changed to `#undef` in
+  `build-database/autoconf.h`.
 
 - `build-ipod6g/rockbox.ipod` and `build-ipod6g/rockbox.zip` were rebuilt on
   `2026-12-20 16:47` with the uncommitted pair-list RAM cache. Firmware build,
@@ -254,25 +342,22 @@ state for future agents.
 
 ### Open observations (not verified since the feature was committed)
 
-1. **`retrieve_entries()` offset guard for `show_favourite_artist`**
-   (`apps/tagtree.c` around line 2170):
-   `if (show_favourite_artist && offset <= (3 + show_album_sorted_offset))`
-   assumes `show_shuffle_all` is also true. When browsing a path like
-   `Genre -> Artist -> Album` (`level == 2`, `csi->tagorder[0] != tag_artist`),
-   `show_shuffle_all` is `false`, so only 4 special entries exist (indices
-   0..3), yet `offset == 4` would still satisfy `offset <= 4` and emit the
-   favourite toggle. Consider computing the entry's actual index or tracking a
-   `special_idx` counter.
-2. **Favourite flow end-to-end status**: no persistent `favourite_*.txt` files
-   existed at the last simulator inspection. Verify add/remove/browse/persist
-   behavior if this feature is next tested (including whether
-   `GO_TO_FILEBROWSER` on `TABLE_FAVOURITE_TOGGLE` refreshes the label and
-   selection cleanly).
-3. **Performance of `favourite_load_line()`**: for each favourite artist,
-   `tagtree_find_artist_seek()` performs a linear scan over `tag_artist`. That
-   is fine for normal-sized lists, though worth keeping in mind if lists grow
-   large.
-4. **Custom theme font sources**: Ubuntu, Inter, Noto Sans, and SF font
+1. **`retrieve_entries()` offset guard for `show_favourite_artist`**: the
+   committed code now computes `favourite_artist_offset` from the special
+   entries actually shown, so the earlier concern no longer applies.
+2. **Favourite flow**: add, remove, list and persistence were exercised
+   through the browser functions in the simulator on `2026-12-20`. The
+   on-screen behaviour after a toggle (label refresh, selection) has not been
+   looked at.
+3. **Blank artist rows from disk**: after files are removed and the database
+   is updated, artists left without tracks show as blank rows in the Artist
+   list until the next commit when the database is read from disk (they are
+   absent when it is in RAM). Selecting one shows "Failed". Present in the
+   committed code as well.
+4. **AppleDouble files in the Mac library**: `/Users/imrannaqvi/music-sync`
+   holds 926 `._*` sidecar files, which make `sync_ipod_music.py` stop with
+   "not a valid FLAC file". Not handled by the script.
+5. **Custom theme font sources**: Ubuntu, Inter, Noto Sans, and SF font
    sources are not in the repository; compiled `.fnt` files are only in
    `build-ipod6g-sim/simdisk/.rockbox/fonts/`.
 
@@ -304,10 +389,10 @@ pgrep -af rockboxui
 
 ## 7. Suggested Next Steps to Resume Session
 
-1. When the iPod is mounted and the user wants installation, install the latest
-   build and compare first-open versus repeat-open album-menu load times.
-2. Decide whether to fix the `show_favourite_artist` offset condition in
-   `apps/tagtree.c` (Observation #1 above).
-3. If testing Favourite Artists / Favourite Albums, verify add/remove/browse
-   and persistence in the simulator or device, including `[Untagged]` handling.
-4. Keep source changes uncommitted unless the user asks for a commit.
+1. Build the iPod firmware from the current tree on the Linux machine,
+   install it when the iPod is mounted, rebuild the database, and compare
+   first-open versus repeat-open Album-menu times and artist browsing times
+   with the previous build.
+2. Decide what `sync_ipod_music.py` should do with `._*` sidecar files
+   (Observation #4 above).
+3. Keep source changes uncommitted unless the user asks for a commit.

@@ -16,24 +16,35 @@ For full history, architecture notes, edge cases, and build timestamps, read
 - `c44b3034ff`: incremental music sync script, tests, and installer tooling.
 - `a460811794`: one-pass album/album-artist listing, using tag seeks returned
   during the existing scan, to address the database album-menu freeze.
+- `b7d5fd7f3f`: keeps the deduplicated album/album-artist pair list in RAM
+  across visits, invalidated by a tagcache generation counter.
 
 See [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md) for detailed history,
 current behavior, and build/device state.
 
 ## Current uncommitted work (preserve)
 
-`apps/tagcache.c`, `apps/tagcache.h`, and `apps/tagtree.c` contain an
-additional album-menu performance improvement:
+`apps/tagcache.c`, `apps/tagcache.h`, `apps/tagtree.c`, `sync_ipod_music.py`,
+and `tests/test_sync_ipod_music.py` contain a set of database and sync
+performance changes made on `2026-12-20` (details in the handoff, section 3.4):
 
-- The deduplicated album/album-artist pair list is retained in RAM across
-  visits. A tagcache generation counter invalidates it on scans/commits, and
-  tagtree unload releases it.
-- The first open after boot still builds the list; subsequent opens reuse it.
+- **Database format changed**: `TAGCACHE_MAGIC` is now `0x54434812` and index
+  entries carry `FLAG_MULTIARTIST`. The database must be rebuilt after this
+  firmware is installed.
+- Artist filtering compares seeks first and reads a track's artist list only
+  for multi-artist tracks; `delete_entry()` no longer reads one artist list
+  per live track.
+- The Album menu reads labels by seek, only for the visible window, and caches
+  the rendered names for repeat visits. It now also works with the database
+  loaded to RAM and when the list is longer than the browser limit.
+- Favourites are held in memory (`favourite_stores`) and re-read after a
+  toggle or a USB connection; the favourites lists resolve in one index pass.
+- `sync_ipod_music.py` skips tag parsing for files whose size, mtime and
+  ctime are unchanged; `--rescan-tags` forces the full scan.
 
-The iPod build and `build-ipod6g/rockbox.zip` were rebuilt on
-`2026-12-20 16:47`. This latest cached-list build has **not** been installed on
-the iPod; the device is currently unmounted. Preserve these source edits and
-generated build outputs.
+These edits were built and tested only as the simulator and the host database
+tool, on a Mac without the ARM toolchain. **No iPod firmware has been built
+from them**; `build-ipod6g/rockbox.zip` on the Linux machine predates them.
 
 Always inspect `git status` and `git diff` before editing, and preserve
 existing worktree changes.
@@ -71,10 +82,13 @@ make -C build-database -j2
   the matching firmware image and required iRB_Classic theme files.
 - The build reports missing BDF source-font files; the installer copies the
   precompiled theme fonts from the simulator.
-- `simdisk/.rockbox/database_idx.tcd` has magic `0x54434811` (11982 entries,
-  updated `2026-12-19 00:24`), but its `database_23.tcd` is unaligned from
-  before the fix — rebuild the database with `Initialize Now` or
-  `build-database/database.ipod6g` to re-enable RAM cache safely.
+- Any database with magic `0x54434811` or older (including the Linux
+  simulator's `simdisk/.rockbox/database_idx.tcd`, last updated
+  `2026-12-19 00:24`) is rejected by the current code — rebuild it with
+  `Initialize Now` or `build-database/database.ipod6g`.
+- Python tests need `mutagen`: `python -m unittest tests.test_sync_ipod_music`.
+- On macOS, `tools/configure` looks for `gcc-16` and the database tool does
+  not link with SDL threads; see the handoff, section 4, for the workarounds.
 - The last simulator tagcache measurement (built from `/home/imran/music-sync`)
   contained 11,918 active tracks, 1,534 distinct albums, and 1,657 distinct
   album/album-artist pairs.

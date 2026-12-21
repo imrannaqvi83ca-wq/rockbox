@@ -91,6 +91,53 @@ class SyncTreeTests(unittest.TestCase):
         self.assertEqual(self.run_sync(), (1, 0, 0))
         self.assertEqual(destination_file.read_bytes(), b"after!")
 
+    def test_unchanged_files_keep_their_fingerprint_without_reading_tags(self):
+        (self.source / "kept.mp3").write_bytes(b"kept")
+        changed = self.source / "changed.mp3"
+        changed.write_bytes(b"old")
+        self.assertEqual(self.run_sync(), (2, 0, 0))
+        first_manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(set(first_manifest["stats"]), {"kept.mp3", "changed.mp3"})
+
+        changed.write_bytes(b"new and longer")
+        real = sync_ipod_music.tag_artwork_fingerprints
+        with patch(
+            "sync_ipod_music.tag_artwork_fingerprints", side_effect=real
+        ) as read_tags:
+            self.assertEqual(self.run_sync(), (1, 1, 0))
+        self.assertEqual([call.args[0].name for call in read_tags.call_args_list],
+                         ["changed.mp3"])
+        second_manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(
+            second_manifest["files"]["kept.mp3"], first_manifest["files"]["kept.mp3"]
+        )
+        self.assertNotEqual(
+            second_manifest["files"]["changed.mp3"],
+            first_manifest["files"]["changed.mp3"],
+        )
+
+        del second_manifest["stats"]
+        self.manifest.write_text(json.dumps(second_manifest), encoding="utf-8")
+        with patch(
+            "sync_ipod_music.tag_artwork_fingerprints", side_effect=real
+        ) as read_tags:
+            self.assertEqual(self.run_sync(), (0, 2, 0))
+        self.assertEqual(read_tags.call_count, 2)
+
+    def test_rescan_tags_reads_every_source_file_again(self):
+        (self.source / "track.mp3").write_bytes(b"track")
+        self.run_sync()
+
+        real = sync_ipod_music.tag_artwork_fingerprints
+        with patch(
+            "sync_ipod_music.tag_artwork_fingerprints", side_effect=real
+        ) as read_tags, redirect_stderr(io.StringIO()):
+            result = sync_tree(
+                self.source, self.destination, self.manifest, rescan_tags=True
+            )
+        self.assertEqual(result, (0, 1, 0))
+        self.assertEqual(read_tags.call_count, 1)
+
     def test_missing_destination_is_restored_and_stale_files_are_removed(self):
         source_file = self.source / "track.mp3"
         destination_file = self.destination / "track.mp3"
