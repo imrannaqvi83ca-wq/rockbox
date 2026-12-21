@@ -7,49 +7,33 @@ upstream commit `d9a4405886`.
 For full history, architecture notes, edge cases, and build timestamps, read
 [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md).
 
-## Committed changes on `multi-artist-support`
+## Recent committed work
 
-- `03835d1261` (`multi-artist and [Shuffle all tracks] in artist`):
-  - `apps/tagcache.c` and `apps/tagcache.h`: multi-artist parsing, indexing
-    (`tag_artistlist` / `database_23.tcd`, separator `'\x1f'`), and filtering.
-    Tagcache magic bumped to `0x54434811`; database must be rebuilt.
-  - `apps/tagnavi.config`: routes Artist browsing/search through `artist`
-    instead of `canonicalartist`.
-  - `apps/tagtree.c` and `apps/lang/english.lang`: adds
-    `[Shuffle all tracks]` in an artist's child listing using
-    `TABLE_ALLSUBENTRIES` and `ONPLAY_CUSTOMACTION_SHUFFLE_SONGS`.
-  - `manual/rockbox_interface/tagcache.tex`: documents multi-artist rules,
-    rebuild requirement, and artist shuffle.
-  - `wps/iRB_Classic.ipod6g.{wps,sbs,fms}`, `wps/iRB_Classic/*`,
-    `backdrops/iRB_Classic.bmp`, and `wps/WPSLIST`: adds the `iRB_Classic`
-    theme (CC BY-SA 3.0 from `anirudhra/rockbox_themes`; keep attribution).
-- `62808c6761` (`scroll bar on right and shuffle album songs`):
-  - `apps/tagtree.c`: adds `TABLE_ALBUM_SHUFFLE` so album track lists also
-    include `[Shuffle all tracks]`.
-  - `manual/rockbox_interface/tagcache.tex`: documents album shuffle.
-  - `wps/WPSLIST` and `wps/wpsbuild.pl`: adds `Scrollbar` support and sets
-    `scrollbar: right` for `iRB_Classic`.
+- `03835d1261`: multi-artist parsing/indexing and artist shuffle.
+- `62808c6761`: album shuffle and right-side scrollbar theme support.
+- `e1ace8a7db`: persistent Favourite Artists and Favourite Albums.
+- `763d67895e`: keeps same-title albums distinct by album artist.
+- `c44b3034ff`: incremental music sync script, tests, and installer tooling.
+- `a460811794`: one-pass album/album-artist listing, using tag seeks returned
+  during the existing scan, to address the database album-menu freeze.
 
-## Uncommitted work in progress (do not revert)
+See [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md) for detailed history,
+current behavior, and build/device state.
 
-The following uncommitted edits implement persistent **Favourite Artists** and
-**Favourite Albums**:
+## Current uncommitted work (preserve)
 
-- `apps/tagcache.c`: pads `tag_artistlist` (`database_23.tcd`) entries to
-  `TAGFILE_ENTRY_CHUNK_LENGTH` (8 bytes) in `build_index()` and rejects
-  misaligned non-filename tags in `do_load_ramcache()` (falling back to disk
-  lookups on older unaligned databases). Fixes mixed-up artist album lists
-  caused by RAM cache offset drift when `tagcache_ram: on`.
-- `apps/lang/english.lang`: adds 6 `LANG_TAGNAVI_*FAVOURITE*` strings.
-- `apps/tagtree.c`: adds `TABLE_FAVOURITE_ARTISTS`, `TABLE_FAVOURITE_ALBUMS`,
-  `TABLE_FAVOURITE_TOGGLE`, file persistence in
-  `/.rockbox/favourite_artists.txt` and `/.rockbox/favourite_albums.txt` with
-  atomic `.tmp`/`.bak` replacement and recovery, `current_name[]`,
-  `tagtree_find_artist_seek()`, add/remove toggles in artist album lists and
-  non-`[Untagged]` album track lists, and two root Database menu entries
-  appended in `load_root()`.
-- `manual/rockbox_interface/tagcache.tex`: documents the favourite menus and
-  backing files.
+`apps/tagcache.c`, `apps/tagcache.h`, and `apps/tagtree.c` contain an
+additional album-menu performance improvement:
+
+- The deduplicated album/album-artist pair list is retained in RAM across
+  visits. A tagcache generation counter invalidates it on scans/commits, and
+  tagtree unload releases it.
+- The first open after boot still builds the list; subsequent opens reuse it.
+
+The iPod build and `build-ipod6g/rockbox.zip` were rebuilt on
+`2026-12-20 16:47`. This latest cached-list build has **not** been installed on
+the iPod; the device is currently unmounted. Preserve these source edits and
+generated build outputs.
 
 Always inspect `git status` and `git diff` before editing, and preserve
 existing worktree changes.
@@ -82,12 +66,15 @@ make -C build-ipod6g-sim -j2
 make -C build-database -j2
 ```
 
-- `build-ipod6g/rockbox.ipod`, `build-ipod6g-sim/rockboxui`, and
-  `build-database/database.ipod6g` were all rebuilt on `2026-12-19` with the
-  `apps/tagcache.c` `tag_artistlist` alignment fix.
+- `build-ipod6g/rockbox.ipod` and `build-ipod6g/rockbox.zip` were rebuilt and
+  verified on `2026-12-20 16:47` with the album-pair RAM cache. The zip embeds
+  the matching firmware image and required iRB_Classic theme files.
+- The build reports missing BDF source-font files; the installer copies the
+  precompiled theme fonts from the simulator.
 - `simdisk/.rockbox/database_idx.tcd` has magic `0x54434811` (11982 entries,
   updated `2026-12-19 00:24`), but its `database_23.tcd` is unaligned from
   before the fix — rebuild the database with `Initialize Now` or
   `build-database/database.ipod6g` to re-enable RAM cache safely.
-- `simdisk/.rockbox/favourite_artists.txt` and `favourite_albums.txt` do not
-  exist yet; favourites still need simulator testing before committing.
+- The last simulator tagcache measurement (built from `/home/imran/music-sync`)
+  contained 11,918 active tracks, 1,534 distinct albums, and 1,657 distinct
+  album/album-artist pairs.

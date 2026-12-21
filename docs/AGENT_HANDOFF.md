@@ -1,8 +1,7 @@
 # AI Agent Handoff & Context — Rockbox iPod 6G (`multi-artist-support`)
 
-Snapshot generated from git history, working tree diff, and simulator state on
-`2026-12-19` after a lost chat session. Read [AGENTS.md](../AGENTS.md) first
-for the short summary and rules.
+Snapshot updated from git history and working tree on `2026-12-20`.
+Read [AGENTS.md](../AGENTS.md) first for the short summary and rules.
 
 ---
 
@@ -12,19 +11,22 @@ for the short summary and rules.
 | --- | --- |
 | Repository path | `/home/imran/work/rockbox` |
 | Current branch | `multi-artist-support` |
-| Upstream tracking | `origin/multi-artist-support` (up to date at `62808c6761`) |
+| Upstream tracking | `origin/multi-artist-support` (up to date at `a460811794`) |
 | Base upstream commit | `d9a4405886` (`h264_player: discard button events queued while the movie loads`) |
-| Stashes | None |
-| Running simulator | None observed at snapshot time |
+| Uncommitted files | `apps/tagcache.c`, `apps/tagcache.h`, `apps/tagtree.c`, `AGENTS.md`, `docs/AGENT_HANDOFF.md` |
+| Untracked files | None |
+| iPod mount | Not mounted at snapshot time |
 
-### Uncommitted Changes (`git diff --stat`)
+### Uncommitted Code Changes
 
 | File | Insertions | Deletions | Purpose |
 | --- | ---: | ---: | --- |
-| `apps/lang/english.lang` | 84 | 0 | 6 new `LANG_TAGNAVI_*FAVOURITE*` strings |
-| `apps/tagcache.c` | 22 | 2 | Fix `tag_artistlist` 8-byte alignment + ramcache alignment guard |
-| `apps/tagtree.c` | 477 | 10 | Persistent Favourite Artists & Favourite Albums |
-| `manual/rockbox_interface/tagcache.tex` | 6 | 1 | Documents favourite menus and backing files |
+| `apps/tagcache.c` | 8 | 0 | Adds generation tracking for tagcache scan/commit invalidation |
+| `apps/tagcache.h` | 1 | 0 | Exposes the tagcache generation getter |
+| `apps/tagtree.c` | 153 | 41 | Reuses the deduplicated album-pair list across menu visits |
+
+`AGENTS.md` and this handoff are also updated to preserve the current project
+state for future agents.
 
 ### Ignored Build Directories & Tools
 
@@ -77,6 +79,19 @@ for the short summary and rules.
   `check_res_feature($l, "Scrollbar")` and emits `scrollbar: $scrollbar` into
   generated `.cfg` files.
 
+### Later commits
+
+- `e1ace8a7db` — `favorities lists`: persistent Favourite Artists and
+  Favourite Albums menus and the tagcache alignment fix described below.
+- `763d67895e` — `Same album name from different album artists`: separates
+  album entries that share a title but have different album artists.
+- `c44b3034ff` — `syncing commands`: incremental music sync tool and related
+  tests/installer support.
+- `a460811794` — `improvements in database navigation`: scans album/artist
+  pairs using tag seeks returned during the existing tagcache iteration,
+  avoiding per-track master-index rereads. This was an installed performance
+  improvement before the current RAM-cache change.
+
 ---
 
 ## 3. Technical Architecture & Invariants
@@ -106,7 +121,7 @@ for the short summary and rules.
     filtering by `tag_artist` against the `tag_artistlist` record rather than
     only comparing a single `tag_seek[tag_artist]`.
 
-### 3.2 Uncommitted Favourite Artists & Favourite Albums (`apps/tagtree.c`)
+### 3.2 Favourite Artists & Favourite Albums (committed in `e1ace8a7db`)
 
 - **New language IDs** (`apps/lang/english.lang`):
   - `LANG_TAGNAVI_FAVOURITE_ARTISTS` (`"Favourite Artists"`)
@@ -155,27 +170,46 @@ for the short summary and rules.
   dereferencing `tagtree_get_entry()` and marks both `TABLE_ALBUM_SHUFFLE` and
   `TABLE_FAVOURITE_TOGGLE` as `ATTR_DIRECTORY`.
 
+### 3.3 Album/Album-Artist Browser Performance
+
+- The custom album browser keeps distinct `(album_seek, albumartist_seek)`
+  entries, so albums with the same title but different album artists remain
+  separate.
+- The committed `a460811794` change collects required tag seeks during the
+  existing sequential track scan and retrieves labels only for the unique
+  pairs. This avoids rereading the master index for each track.
+- Current uncommitted code in `apps/tagtree.c` caches the deduplicated pair
+  list in RAM for subsequent menu visits. A tagcache generation counter in
+  `apps/tagcache.c/.h` invalidates that cache on scans/commits; tagtree unload
+  frees it. The initial open still builds the list, and labels are still read
+  when the cached list is used.
+- Last simulator measurement from `/home/imran/music-sync`: 11,918 active
+  tracks, 1,534 distinct albums, and 1,657 album/album-artist pairs. This was
+  a simulator cache measurement, not a live iPod read.
+
 ---
 
-## 4. Build & Simulator Disk State
+## 4. Build & Device State
 
-### File Timestamps (local time, `-0700`)
-
-| Path | Last Modified | Notes |
-| --- | --- | --- |
-| `apps/lang/english.lang` | `2026-12-18 17:26:26` | Uncommitted |
-| `manual/rockbox_interface/tagcache.tex` | `2026-12-18 17:59:43` | Uncommitted |
-| `apps/tagtree.c` | `2026-12-19 00:18:00` | Uncommitted |
-| `apps/tagcache.c` | Updated `2026-12-19` | Uncommitted fix for `tag_artistlist` ramcache alignment |
-| `build-ipod6g-sim/rockboxui` | Rebuilt `2026-12-19` | Includes `tagcache.c` alignment fix |
-| `build-ipod6g/rockbox.ipod` | Rebuilt `2026-12-19` | Includes `tagcache.c` alignment fix |
-| `build-database/database.ipod6g` | Rebuilt `2026-12-19` | Includes `tagcache.c` alignment fix |
+- `build-ipod6g/rockbox.ipod` and `build-ipod6g/rockbox.zip` were rebuilt on
+  `2026-12-20 16:47` with the uncommitted pair-list RAM cache. Firmware build,
+  ZIP integrity, embedded firmware match, and `git diff --check` passed.
+- This latest build has **not** been installed on the iPod. The currently
+  installed version is the preceding build containing the committed
+  one-pass/tag-seek optimization. The user reported 3–4 second album-menu
+  loading on that preceding version; the RAM-cache improvement has not yet
+  been measured on the device.
+- At last check the iPod was not mounted. When it is connected and installation
+  is requested, run `install-rockbox-changes.sh`, then compare first-open and
+  repeat-open album-menu times.
+- The build reports missing BDF source-font files; the installer uses the
+  precompiled theme fonts from the simulator.
 
 ### Simulator Disk (`build-ipod6g-sim/simdisk/`)
 
 - `Music` -> symlink to `/home/imran/music-sync` (**external library, do not modify**).
-- `.rockbox/database_idx.tcd`: magic `0x54434811`, `11982` entries, updated
-  `2026-12-19 00:24`. `database_23.tcd` is present (`308029` bytes).
+- Last inspected `.rockbox/database_idx.tcd`: magic `0x54434811`, `11982`
+  entries, updated `2026-12-19 00:24`. This simulator state may be stale.
 - `.rockbox/config.cfg`: created by `03835d1261M-261219`; selects
   `iRB_Classic`, `statusbar: off`, `scrollbar: right`, `show icons: off`,
   `tagcache_ram: on`, `tagcache_autoupdate: on`,
@@ -187,14 +221,14 @@ for the short summary and rules.
     (`playcount > "3" & autoscore > "85"`). Do not confuse these with the new
     persistent `"Favourite Artists"` / `"Favourite Albums"` menus appended by
     `load_root()`.
-- `.rockbox/favourite_artists.txt` and `.rockbox/favourite_albums.txt`: do
-  **not** exist yet.
+- `.rockbox/favourite_artists.txt` and `.rockbox/favourite_albums.txt` did
+  **not** exist at the last simulator inspection (`2026-12-19`).
 
 ---
 
 ## 5. Known Observations, Fixed Bugs & Edge Cases
 
-### Fixed (uncommitted in `apps/tagcache.c`)
+### Fixed (committed in `e1ace8a7db`)
 
 - **Mixed-up artist album lists when `tagcache_ram: on`** (e.g., `Abida Parveen`
   displaying Adnan Sami's albums `KISI DIN`, `Press Play`, `Tera Chehra`):
@@ -213,11 +247,12 @@ for the short summary and rules.
        `(char *)fe - tcramcache.hdr->tags[tag] != pos` for `tag != tag_filename`
        and aborts RAM cache loading cleanly (falling back to accurate disk
        lookups) if an older unaligned `database_23.tcd` is encountered.
-  - **Action required for RAM cache speed**: rebuild `simdisk/.rockbox` (and
-    the iPod's database) with `Initialize Now` or the rebuilt
-    `build-database/database.ipod6g` so `database_23.tcd` is 8-byte aligned.
+  - **Database state**: the iPod database was rebuilt after installing the
+    fix, per the user's report. The simulator cache inspected on `2026-12-19`
+    predates that rebuild and should be regenerated before relying on its RAM
+    cache.
 
-### Open observations (not yet changed)
+### Open observations (not verified since the feature was committed)
 
 1. **`retrieve_entries()` offset guard for `show_favourite_artist`**
    (`apps/tagtree.c` around line 2170):
@@ -228,11 +263,11 @@ for the short summary and rules.
    0..3), yet `offset == 4` would still satisfy `offset <= 4` and emit the
    favourite toggle. Consider computing the entry's actual index or tracking a
    `special_idx` counter.
-2. **Untested uncommitted favourites feature**: both firmware and simulator
-   binaries were rebuilt, and no `favourite_*.txt` files exist yet in
-   `simdisk/.rockbox/`. Verify add/remove/browse/persist behavior in the
-   simulator (including confirming whether `rc = GO_TO_FILEBROWSER` on
-   `TABLE_FAVOURITE_TOGGLE` refreshes the label and selection cleanly).
+2. **Favourite flow end-to-end status**: no persistent `favourite_*.txt` files
+   existed at the last simulator inspection. Verify add/remove/browse/persist
+   behavior if this feature is next tested (including whether
+   `GO_TO_FILEBROWSER` on `TABLE_FAVOURITE_TOGGLE` refreshes the label and
+   selection cleanly).
 3. **Performance of `favourite_load_line()`**: for each favourite artist,
    `tagtree_find_artist_seek()` performs a linear scan over `tag_artist`. That
    is fine for normal-sized lists, though worth keeping in mind if lists grow
@@ -269,12 +304,10 @@ pgrep -af rockboxui
 
 ## 7. Suggested Next Steps to Resume Session
 
-1. Test the uncommitted Favourite Artists / Favourite Albums flow in
-   `build-ipod6g-sim/rockboxui` (add, remove, browse from Database root,
-   verify persistence across restart / DB reinit, verify `[Untagged]` album
-   omits the option).
+1. When the iPod is mounted and the user wants installation, install the latest
+   build and compare first-open versus repeat-open album-menu load times.
 2. Decide whether to fix the `show_favourite_artist` offset condition in
    `apps/tagtree.c` (Observation #1 above).
-3. Rebuild `build-database/database.ipod6g` if needed.
-4. Commit the uncommitted favourites changes (and optionally `AGENTS.md` /
-   `docs/AGENT_HANDOFF.md`) once verified.
+3. If testing Favourite Artists / Favourite Albums, verify add/remove/browse
+   and persistence in the simulator or device, including `[Untagged]` handling.
+4. Keep source changes uncommitted unless the user asks for a commit.

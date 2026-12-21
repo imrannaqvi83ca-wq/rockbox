@@ -198,6 +198,7 @@ bool tagcache_modify_numeric_entry(struct tagcache_search *tcs,
 
 struct tagcache_stat* tagcache_get_stat(void);
 int tagcache_get_commit_step(void);
+uint32_t tagcache_get_data_generation(void);
 bool tagcache_prepare_shutdown(void);
 void tagcache_shutdown(void);
 void tagcache_remove_statefile(void);

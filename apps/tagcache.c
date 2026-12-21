@@ -324,6 +324,7 @@ struct master_header {
 };
 
 static struct master_header current_tcmh;
+static volatile uint32_t tagcache_data_generation;
 
 #ifdef HAVE_TC_RAMCACHE
 
@@ -4112,6 +4113,12 @@ void tagcache_commit_finalize(void)
 {
     tc_stat.ready = check_all_headers();
     tc_stat.readyvalid = true;
+    tagcache_data_generation++;
+}
+
+uint32_t tagcache_get_data_generation(void)
+{
+    return tagcache_data_generation;
 }
 
 #if !defined(PLUGIN)
@@ -5689,6 +5696,7 @@ void do_tagcache_build(const char *path[])
     struct tagcache_header header;
     bool ret;
 
+    tagcache_data_generation++;
     str_setlen(curpath, 0);
     data_size = 0;
     total_entry_count = 0;
