@@ -115,6 +115,10 @@
 %Vb(ffffff)
 %xd(L)
 #
+#-- Audio codec and bitrate
+%V(195,174,123,18,2)%Vf(222222)
+%s%al%?pE(15)<%?Fn<%Fc %Fb kbps %Fv|%fc %fb kbps %fv>|%fc %fb kbps %fv>
+#
 #-- Ratings images
 ##- %V(160,116,66,13,-)
 %V(195,116,66,13,-)
